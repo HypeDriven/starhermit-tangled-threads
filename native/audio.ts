@@ -44,7 +44,6 @@ export function loadSfx(): void {
       if (list.length) banks.set(ev, new SoundBank({ clips: list, bus: ev === "uiClick" ? "interface" : "effects" }));
     });
   }
-  void renderSynthesis();
 }
 
 export function play(ev: Sfx): void {
@@ -99,7 +98,17 @@ export function setMusicIntensity(v: number): void { intensity = Math.max(0, Mat
 let musicIn = 0;
 
 /** Each frame: once the first press came and the mixer runs, the ambience and the music. */
+let __bedsStarted = false;
+function startBeds(): void {
+  if (__bedsStarted) return;
+  __bedsStarted = true;
+  void (async () => {
+    void renderSynthesis();
+  })();
+}
+
 export function update(dt: number): void {
+  startBeds();
   if (!wanted || context.state !== "running" || !ambClip) return;
   if (!ambVoice) {
     try { ambVoice = playClip(ambClip, { bus: "music", gain: suspended ? 0 : AMB_GAIN, loop: true }); } catch { ambVoice = null; }

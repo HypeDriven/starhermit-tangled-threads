@@ -12,7 +12,7 @@
     "metadataSource": "starhermit.txt",
     "createdAt": "2026-09-01T09:42:15.178416+00:00",
     "coverArtSource": "manifest",
-    "coverArtUpdatedAt": "2026-11-28T15:50:13.413696+00:00",
+    "coverArtUpdatedAt": "2026-12-01T22:26:53.817848+00:00",
     "submittedByUserId": "2712e04e-461b-4d23-81ae-e40b429128a8",
     "submittedByUsername": "starhermit",
     "hosting": {
@@ -22,9 +22,9 @@
       "pinnedCommitSha": null,
       "deployedCommitSha": null,
       "deployError": null,
-      "deployedAt": "2026-11-28T15:50:13.403382+00:00",
+      "deployedAt": "2026-12-01T22:26:53.8064+00:00",
       "externalLaunchUrl": null,
-      "engineVersion": "1.53.0",
+      "engineVersion": "1.55.0",
       "deployWarning": null
     },
     "description": "Route colored strands without crossings and reel each one into its matching spool.",
@@ -36,19 +36,19 @@
     "links": [],
     "isDisabled": false
   },
-  "publishedAt": "2026-11-28T15:50:13.679Z",
-  "sourceCommit": "224d1e97c9a2b84ed5b245b8250168f00c6a2b78",
-  "bytesReceived": 2920902,
-  "archiveSha256": "12eb7a17895bd944edbfcb28047d81f7205d5ba3e8b97121e87f4cf48fa75f03",
+  "publishedAt": "2026-12-01T22:26:53.909Z",
+  "sourceCommit": "d978f0f6b3b8fc256900d87d766e80f595183229",
+  "bytesReceived": 2919631,
+  "archiveSha256": "e0d673cbffc47e9bc5417a2fef8b9cd17992d0ea83a136622ae2e07a6fae46c7",
   "indexSha256": "0ecf1e857a7c09bb10380e203aee9673622575a33ed71847708122afb2afbf78",
   "result": {
     "clientPublished": true,
     "serverImageLoaded": false,
     "imageDigest": null,
-    "bytesReceived": 2920902,
+    "bytesReceived": 2919631,
     "mode": "replace",
     "filesRemoved": 0,
-    "engineVersion": "1.53.0",
+    "engineVersion": "1.55.0",
     "deployWarning": null
   },
   "liveVerification": {

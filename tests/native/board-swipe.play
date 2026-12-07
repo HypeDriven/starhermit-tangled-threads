@@ -14,6 +14,7 @@ frames 10
 touch Stage 1,
 until 300 Reeled 0/3
 frames 60
+save journey-touch-board
 # red: cells 1 → 5 → 9, then 9 → 10 → 11 (its spool), reel
 touch 163 356
 frames 10
@@ -51,3 +52,4 @@ frames 10
 expect Board complete!
 expect 13 moves (par 12) · 0 hints
 expect =1775
+save journey-touch-results

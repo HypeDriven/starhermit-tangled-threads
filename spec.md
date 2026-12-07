@@ -1,13 +1,16 @@
 # Tangled Threads — specification
 
-Tangled Threads is a single-player routing puzzle on a cozy fiber-art worktable. You route coloured strands across a grid without crossings, then reel each one into the spool of its colour. It is a StarHermit engine **script game**: one package (`starhermit.txt`: `engine.version=1.55.0`, `engine.minor=55`, entry `native/main.ts`). The StarHermit client plays it natively, and browsers play it through the engine's web runtime (the loader `index.html` that `npm run package` writes).
+Tangled Threads is a single-player routing puzzle on a cozy fiber-art worktable. You route coloured strands across a grid without crossings, then reel each one into the spool of its colour. It is a StarHermit engine **script game**: one package (`starhermit.txt`: `engine.version=1.58.0`, `engine.minor=58`, entry `native/main.ts`). The StarHermit client plays it natively, and browsers play it through the engine's web runtime (the loader `index.html` that `npm run package` writes).
 
 ## Rules (src/rules.js — pure, deterministic)
 
 - A board is `cols × rows` cells. Each strand has an **anchor** (where its path starts) and a **spool** cell. A strand's path starts as `[anchor]`.
-- **Extend** moves a strand's tip into an edge-adjacent cell that no strand occupies. A spool cell belonging to another, unreeled strand is blocked (`wrong-spool`). Strands never share or cross a cell.
-- **Retract** pulls the tip back one cell. **Reel** is allowed when the tip rests on the strand's own spool, and the strand is then done.
-- The board is complete when every strand is reeled. A Challenge also ends at its move limit (`move-limit`).
+- **Extend** moves a strand's tip into an edge-adjacent cell that no strand occupies. A spool cell belonging to another, unreeled strand is blocked (`wrong-spool`). Outside bridge cells, strands never share or cross a cell.
+- **Bridge cells** (`level.bridges`) allow two perpendicular strands to cross (one horizontally over the arch, one vertically underneath). Leaving a bridge cell must continue straight along the same axis (`bridge-straight`), and a second strand cannot cross on the same axis (`cell-occupied`).
+- **Warp pairs** (`level.warps`) link two portal cells as the same point on a path. Extending onto either portal places the strand on both cells in a single move and emerges at the partner portal; retracting from the exit pulls out of both portal cells together. Both portal cells must be free to enter.
+- **Full Loom (cover)** boards (`level.cover`) require every cell on the grid to lie on some strand before any strand can be reeled (`board-not-covered`).
+- **Retract** pulls the tip back one cell (or across a warp pair). **Reel** is allowed when the tip rests on the strand's own spool (and every cell is covered on Full Loom boards), and the strand is then done.
+- The board is complete when every strand is reeled. A Challenge also ends at its move limit (`move-limit`), and a Time Trial board ends when its countdown clock reaches zero (`time-up`).
 - Moves count extends and reels, but not retracts. Rejected actions count as invalid. Hints count as hints.
 - **Score**, all integers:
   - completion = 1000 × reeled / strands;
@@ -26,11 +29,13 @@ Every level is generated deterministically from its id:
 - `stage-1` to `stage-40` (Journey: size, strand count and path lengths grow by tier; every 8th stage is a mastery stage);
 - `practice-easy|medium|hard`;
 - `challenge-1` to `challenge-12` (move limit = par + 2);
-- `daily-YYYY-MM-DD`.
+- `cover-1` to `cover-8` (standalone Full Loom boards);
+- `daily-YYYY-MM-DD`, `daily-YYYY-MM-DD-2` and `daily-YYYY-MM-DD-3` (Daily pack);
+- `pack-<packId>-<n>` — 2,550 boards across 9 named packs (`kids` 250, `starter` 300, `regular` 300, `jumbo` 300, `extreme` 300, `cover` 300, `bridges` 300, `warps` 300, `timed` 200).
 
-The generator grows each solution path by a random walk from its spool, so a solution always exists. The validator replays that solution through the rules, and par is the solution's move count.
+Classic levels grow each solution path by a random walk from its spool; Full Loom boards randomize a Hamiltonian path over all cells via seeded backbite moves; Bridge boards place 1–3 interior crossings with disjoint neighborhoods and route perpendicular strands straight across each; Warp boards place 1–2 non-adjacent portal pairs and route a strand through each pair; Time Trial boards pair classic routes with a par-calibrated countdown clock (`timeLimitMs`). The validator replays every solution through the real rules, and par is the solution's move count.
 
-The generator shuffles with a random comparator. Its sort is therefore named (`v8Sort`: Chrome's binary-insertion sort, comparator call for comparator call, checked against recorded Chrome traces in tests/fixtures/chrome-sort.json). This makes every engine — natively, in browsers, in Node — generate the boards the browser build's players saw on a fresh page. Challenge 11 and a few Daily dates have no board under Chrome's sort in 64 salts, and the browser build threw on them. Those ids fall back to the first board that Node's sort (`v8RunSort`) gives.
+The generator uses named sort implementations to keep the same boards across native, browser and Node. It tries Chrome's binary-insertion sort (`v8Sort`), checked against traces in `tests/fixtures/chrome-sort.json`, then Node's `v8RunSort`. Daily boards that exhaust both use a deterministic set of disjoint routes. The first board of each pack preserves the original Daily ID and generation order for saved scores and replays.
 
 There are five board themes (Walnut Worktable, Rosewood Studio, Sage Sunroom, Indigo Night, Birch Morning) and six strand colours, plus a colour-vision-safe palette (Okabe-Ito). The five lesson steps and five achievements are listed in content.js.
 
@@ -38,7 +43,8 @@ There are five board themes (Walnut Worktable, Rosewood Studio, Sage Sunroom, In
 
 - **Learn** — the First Stitches board with five lesson steps in the hint bar: select, extend, reach the spool, reel, then finish alone. Finishing it marks the tutorial done. Not ranked.
 - **Journey** — 40 stages, picked from a list that shows each stage's best score. **Next** on the results starts the following stage. Ranked.
-- **Daily** — one board per UTC day. The date comes from the platform clock (`serverNow`), or the device clock when offline. Undo is not available. Ranked.
+- **Packs** — 2,550 puzzles organized into nine independently playable packs: five difficulty bands from **Kids** (4×4) through **Starter**, **Regular**, **Jumbo**, and **Extreme** (7×7–8×8), plus four special packs (**Full Loom**, **Bridges**, **Warps**, and **Time Trial**). Any pack can be opened directly with paginated board browsing (25 boards per page) and a one-tap **Play #N** button for the next unsolved board. Ranked.
+- **Daily** — three ranked boards per UTC day. Yesterday's pack stays playable. Each board tracks its own best score. The date comes from the platform clock (`serverNow`), or the device clock when offline. Undo is unavailable.
 - **Practice** — easy, medium or hard. Undo is allowed. Not ranked.
 - **Challenge** — 12 boards with tight move limits. Ranked.
 
@@ -47,18 +53,18 @@ There are five board themes (Walnut Worktable, Rosewood Studio, Sage Sunroom, In
 The board is always visible behind the UI. The HUD's window rectangles are passed to the renderer, which frames the board in the space left free with a view offset (render.js `applyPlayFrame`, unchanged).
 
 - **Title** — over the live board: a demo board mid-solve under a darkened radial scrim, with a slow camera drift. It shows the title, the tagline, and the **Play**, **Help** and **Settings** buttons. Guests see **Sign in with StarHermit**; signed-in players see **Invite a friend** when there is a link. Below these come Journey progress (or the intro line) and, when signed in, the player's name with the cloud-sync state.
-- **Choose a mode** — five mode cards in auto-fit columns. Picking one opens its detail panel: name and info, then **Start** and **Back** (Learn, Daily) or **Back** and the level list (Journey, Practice, Challenge). The panel scrolls into view. Escape returns to the title.
+- **Choose a mode** — six mode cards in auto-fit columns (Learn, Journey, Packs, Daily, Practice, Challenge). Picking one scrolls its detail panel into view. Learn offers **Start**, Daily offers **Today** and **Yesterday** with three board choices, Packs lists all nine packs with completion counts and paginated 25-board views, and Journey, Practice and Challenge list their levels. Escape returns to the title.
 - **Play**:
-  - The HUD pills (level, Reeled n/N, Moves n (par p) or Moves n/limit, timer) are centred at the top and wrap into rows.
-  - The **board mirror** sits at the top left (top right when left-handed). Each cell is a button named as the old aria-labels named it, for example "Strand 1 tip, on its spool, row 3 column 1" or "Empty cell, row 2 column 3", and draws as the old mirror did, including the keyboard cursor's dashed ring.
+  - The HUD pills (level, Reeled n/N, Filled n/N on Full Loom boards, Moves n (par p) or Moves n/limit, elapsed timer or Time countdown on Time Trial boards) are centred at the top and wrap into rows.
+  - The **board mirror** sits at the top left (top right when left-handed). Each cell is a button named as the old aria-labels named it, for example "Strand 1 tip, on its spool, row 3 column 1" or "Empty cell, row 2 column 3", plus bridge (`╬`), warp (`◎`), and uncovered Full Loom dot (`·`) markers, including the keyboard cursor's dashed ring.
   - The **action tray** holds Reel (R), Undo (U), Hint (H) and Pause (Esc), reversed when left-handed. It sits above the hint bar, or forms a column at the right on short landscape screens. On phones its buttons share the width and wrap their labels.
   - The **hint bar** shows lesson text, hints and rule explanations. It sits at the bottom, or at the top on short landscape screens.
 - **Pause** (Escape, the tray, or a hidden window) — Resume, Restart, Leave round. It also holds the game's settings:
   - Colour-vision-safe palette, Left-handed controls, Tutorial (Replay tutorial);
   - a note that volumes, graphics, language, larger text, high contrast, reduced motion and vibration are in the StarHermit Options, with **Open Options** and **Key bindings** buttons.
   - Opened from the title as **Settings**, it has **Back** only.
-- **Results** — Board complete! or Out of moves, then the summary line (level · moves (par) · hints · seconds), the score breakdown table, and the leaderboard line or "Offline — score kept locally" (ranked, signed out). Unlocked achievements follow, then **Next**, **Retry** and **Home**.
-- **Help** — the five rule cards and the keyboard card, built from the current bindings. **Close** returns.
+- **Results** — Board complete!, Out of moves, or Time's up, then the summary line (level · moves (par) · hints · seconds), the score breakdown table, and the leaderboard line or "Offline — score kept locally" (ranked, signed out). Unlocked achievements follow, then **Next**, **Retry** and **Home**.
+- **Help** — the six rule cards (including Special packs) and the keyboard card, built from the current bindings. **Close** returns.
 
 Layouts follow the old media queries:
 
@@ -93,14 +99,15 @@ The scene is the browser build's three.js r185 scene, ported almost line for lin
 - the camera: 42°, pulled back 1.45× in portrait;
 - the table, felt pad and checkered cells (bevelled when detailed);
 - the spools: lathe-turned bobbins with wound thread and a label disc when detailed, cylinders when plain;
-- each strand: an anchor bead, a yarn tube (Catmull-Rom tube with a stretched twist texture) and an emissive tip bead, lifted when selected, with the breathing selection ring;
+- each strand: an anchor bead, a yarn tube (Catmull-Rom tube with a stretched twist texture, arching over horizontal bridge crossings and splitting cleanly across warp portals) and an emissive tip bead, lifted when selected, with the breathing selection ring;
+- special board markers: miniature wooden loom bridge arches on bridge cells, paired glowing metallic embroidery eyelets on warp pairs, and brass pin-dots on uncovered cells of Full Loom boards;
 - the props: needle cushion; pins, brass thimble, yarn ball and the running stitch when detailed;
 - dust motes, reel sparks (over-bright, so they bloom), the event shake and the title drift.
 
 At minor 23 the engine follows three r185:
 
 - light intensities are the old page's (key 2.4, rim 0.45, hemisphere 0.85 / 0.5 and ambient 0.25 / 0.08 without / with reflections, no ÷π);
-- the key light's shadow uses the old shadow camera (fitShadow: a square box half the board plus 2.2, near 4, far 26), bias −0.0004, normal bias 0.02, radius 3 and PCF;
+- the key light's shadow uses the old shadow camera (fitShadow: a square box half the board plus 2.2, near 4, far 26), bias −0.0004, normal bias 0.02, radius 3 and PCF, plus engine 1.58.0's contact-hardening PCSS `shadow.penumbra` on High and Ultra tiers;
 - reflections are the old page's PMREM RoomEnvironment (sigma 0.04) as `scene.environment` at `environmentIntensity` 0.42. r185's `RoomEnvironment()` is the 900-candela room lowered 3.5, so the port passes the renderer and sets `position.y = -3.5`.
 
 ACES tone mapping runs at exposure 1.05. The procedural textures are baked from render.js's own noise into assets/tex (`npm run textures`) at each texture budget.
@@ -148,7 +155,7 @@ Sound:
   - the dev server (tests/server.test.mjs).
 - `npm run test:native` (tests/native.mjs):
   - the web index is up to date, tsc passes, and `starhermit check .` has zero warnings;
-  - the play scripts from `npm run plays` (tools/gen-plays.mjs): Journey 1–2 by keyboard, Learn by finger on a DPR-3 phone, a Challenge lost at its limit, Practice sideways with undo, hint and the pause panel, and the menus (help, settings, Daily);
+  - the play scripts from `npm run plays` (tools/gen-plays.mjs): Journey 1–2 by keyboard, Learn by finger on a DPR-3 phone, a Challenge lost at its limit, Practice sideways with undo, hint and the pause panel, the menus (help, settings, Daily), and Packs mechanics (Full Loom, Bridges, Warps, Time Trial);
   - hand-measured board scripts: stage 1 by mouse drags and by finger swipes on the 3D board.
 - `npm run test:browser` (tools/browser-play.mjs) plays the packaged loader in GPU Chrome:
   - desktop: stage 1 by mouse on the board, pause, stage 2 on the mirror;
@@ -178,9 +185,9 @@ The string tables include complete regional variants for `fr-BE`, `de-BE`, `en-S
 
 Cosmetic particle emitters use native GPU particles with automatic CPU fallback on devices or graphics tiers without GPU particle support.
 
-## Engine 1.55.0
+## Engine 1.58.0
 
-Browser play uses the WebGPU-only StarHermit 1.55.0 web runtime. Automatic ray-traced shadows are enabled on supported Vulkan devices, with mapped-shadow fallbacks elsewhere. Packaging creates block-compressed runtime textures and compressed glTF copies, retaining original image fallbacks.
+The host provides Auto and Custom graphics in Options. Auto can use a platform recommendation and WebGPU frame timings. Custom can lower the effects requested by the game. Options › Online › Share performance data controls the engine's recommendation and reporting requests. Automatic ray-traced shadows are enabled on supported Vulkan devices, with mapped-shadow fallbacks elsewhere. Packaging creates block-compressed runtime textures and compressed glTF copies, retaining original image fallbacks.
 
 The help screen replays through retained native UI while its contents, options, layout and key bindings are unchanged.
 

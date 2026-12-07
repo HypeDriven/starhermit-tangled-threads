@@ -34,14 +34,14 @@ import { frame } from "starhermit:engine";
 import { bindings, primaryPointer, requestRebind } from "starhermit:input";
 import * as draw from "starhermit:draw";
 import * as ui from "starhermit:ui";
-import { Content } from "./game.ts";
-import { S, T, levelName, rich } from "./i18n.ts";
+import { Content, Rules } from "./game.ts";
+import { S, T, levelName, packName, rich } from "./i18n.ts";
 import * as platform from "./platform.ts";
 import * as render from "./render.ts";
 import { token } from "./style.ts";
 import {
   achievementName, app, closeHelp, doHint, doUndo, fresh, invite, later, leaveRound, nextLevel, onMirrorCell, pauseGame, reelSelected,
-  restart, resultsHeadline, resumeGame, selectMode, showHelp, showModes, showSettings, showTitle, signIn, startDaily, startLevel,
+  restart, resultsHeadline, resumeGame, selectMode, showHelp, showModes, showSettings, showTitle, signIn, startLevel,
 } from "./main.ts";
 import * as audio from "./audio.ts";
 
@@ -54,6 +54,11 @@ function layoutNow(): Layout {
 }
 const lastSize = new Map<string, ui.Rect>();
 let detailFrame = -100;
+let dailyDaysAgo = 0;
+let selectedPack: string | null = null;
+let packPage = 0;
+const PACK_PAGE_SIZE = 25;
+const WARP_HEX = ["#f5c84c", "#4cd6d0", "#f27ca6"];
 function textWidth(text: string, style: string, kind?: "button" | "heading", size?: number): number {
   return ui.measureText(text, { ...(kind ? { kind } : {}), style: size ? [style, { text: { size } }] : [style] }).width / ui.preferences().scale;
 }
@@ -154,9 +159,10 @@ function shell(L: Layout): ui.Rect[] | null {
   const pills = [
     levelName(s.level.id),
     T("hudReeled", { done, total: st.strands.length }),
-    st.moveLimit != null ? T("hudMovesLimit", { moves: st.moves, limit: st.moveLimit }) : T("hudMovesPar", { moves: st.moves, par: st.par }),
-    fmtTime(s.now()),
   ];
+  if (st.cover) pills.push(T("hudFilled", { filled: Rules.coveredCount(st), total: st.cols * st.rows }));
+  pills.push(st.moveLimit != null ? T("hudMovesLimit", { moves: st.moves, limit: st.moveLimit }) : T("hudMovesPar", { moves: st.moves, par: st.par }));
+  pills.push(st.timeLimitMs != null ? T("hudTimeLeft", { time: fmtTime(s.timeRemainingMs() ?? 0) }) : fmtTime(s.now()));
   const hudW = L.lw - 16;
   const rows: string[][] = [[]];
   let used = 0;
@@ -225,9 +231,16 @@ function mirror(L: Layout): ui.Rect {
   const st = s.state;
   const cvd = platform.options.cvdPalette;
   const cellPx = L.phone ? 26 : 30, gap = 3;
-  const info = new Map<number, { strand?: number; tip?: boolean; anchor?: boolean; done?: boolean; spool?: number }>();
+  const info = new Map<number, { strand?: number; secondStrand?: number; tip?: boolean; anchor?: boolean; done?: boolean; spool?: number }>();
   st.strands.forEach((x, i) => {
-    x.path.forEach((cell, k) => info.set(cell, { strand: i, tip: k === x.path.length - 1, anchor: k === 0, done: x.done }));
+    x.path.forEach((cell, k) => {
+      const prev = info.get(cell);
+      if (prev && prev.strand !== undefined && prev.strand !== i) {
+        info.set(cell, { ...prev, secondStrand: i, tip: prev.tip || k === x.path.length - 1 });
+      } else {
+        info.set(cell, { ...(prev || {}), strand: i, tip: k === x.path.length - 1, anchor: k === 0, done: x.done });
+      }
+    });
     if (!x.done) info.set(x.spool, { ...(info.get(x.spool) || {}), spool: i });
   });
   const hex = (i: number): string => "#" + (cvd ? Content.STRAND_COLORS_CVD : Content.STRAND_COLORS)[st.strands[i]!.color % 6]!.toString(16).padStart(6, "0");
@@ -248,22 +261,37 @@ function mirror(L: Layout): ui.Rect {
             for (let c = 0; c < st.cols; c++) {
               const cell = r * st.cols + c;
               const inf = info.get(cell);
+              const bridge = Rules.isBridge(st, cell);
+              const warpPair = Rules.warpPairIndex(st, cell);
               const where = T("cellWhere", { row: r + 1, col: c + 1 });
               let label: string, fill = token("pill"), border = token("panel-border"), glyph = "", glyphColor = "#ffffff", fade = false, sel = false;
+              let crossHex: string | null = null;
               if (inf && inf.strand !== undefined) {
                 const h = hex(inf.strand);
-                glyph = inf.tip ? (inf.spool !== undefined ? "◉" : "●") : "—";
-                fill = h; border = h; glyphColor = ink(h); fade = !!inf.done;
+                if (inf.secondStrand !== undefined) crossHex = hex(inf.secondStrand);
+                glyph = bridge ? (inf.tip ? "●" : "╬") : warpPair >= 0 ? (inf.tip ? "●" : "◎") : inf.tip ? (inf.spool !== undefined ? "◉" : "●") : "—";
+                fill = h; border = warpPair >= 0 ? WARP_HEX[warpPair % WARP_HEX.length]! : h; glyphColor = ink(h); fade = !!inf.done;
                 const part = T(inf.tip ? "partTip" : inf.anchor ? "partAnchor" : "partBody");
-                const flags = (inf.done ? T("cellReeled") : "") + (inf.spool !== undefined ? T("cellOnSpool") : "");
+                const flags = (inf.done ? T("cellReeled") : "") + (inf.spool !== undefined ? T("cellOnSpool") : "")
+                  + (bridge ? T("cellOnBridge") : "") + (warpPair >= 0 ? T("cellOnWarp", { pair: warpPair + 1 }) : "");
                 label = T("cellStrand", { n: inf.strand + 1, part, flags, where });
-                sel = inf.strand === app.selection;
+                sel = inf.strand === app.selection || inf.secondStrand === app.selection;
               } else if (inf && inf.spool !== undefined) {
                 const h = hex(inf.spool);
                 glyph = "◉"; border = h; glyphColor = h;
                 label = T("cellEmptySpool", { n: inf.spool + 1, where });
                 sel = inf.spool === app.selection;
-              } else label = T("cellEmpty", { where });
+              } else if (bridge) {
+                glyph = "╬"; border = "#c29563"; glyphColor = "#e8c474";
+                label = T("cellBridge", { where });
+              } else if (warpPair >= 0) {
+                const wh = WARP_HEX[warpPair % WARP_HEX.length]!;
+                glyph = "◎"; border = wh; glyphColor = wh;
+                label = T("cellWarp", { pair: warpPair + 1, where });
+              } else {
+                if (st.cover) { glyph = "·"; glyphColor = "#e8c474"; }
+                label = T("cellEmpty", { where });
+              }
               const cursor = cell === app.cursorCell;
               const res = ui.id(`cell-${cell}`).widget(label, {
                 role: "button", size: { width: cellPx, height: cellPx },
@@ -273,6 +301,7 @@ function mirror(L: Layout): ui.Rect {
                   if (sel) draw.roundRect(rc.x - 3 * k, rc.y - 3 * k, rc.width + 6 * k, rc.height + 6 * k, rad + 3 * k, token("accent"));
                   draw.roundRect(rc.x, rc.y, rc.width, rc.height, rad, border + a);
                   draw.roundRect(rc.x + 2 * k, rc.y + 2 * k, rc.width - 4 * k, rc.height - 4 * k, Math.max(0, rad - 2 * k), fill + a);
+                  if (crossHex) draw.rect(rc.x + rc.width * 0.32, rc.y + 2 * k, rc.width * 0.36, rc.height - 4 * k, crossHex + "ff");
                   if (glyph) draw.text(glyph, rc.x + rc.width / 2, rc.y + rc.height / 2 - 7 * k, __l10nDrawOptions({ size: 12.8 * k, color: glyphColor, align: "center", weight: "bold" }));
                   if (cursor) dashed(rc.x - 4 * k, rc.y - 4 * k, rc.width + 8 * k, rc.height + 8 * k, 3 * k, token("focus"));
                 },
@@ -384,13 +413,24 @@ function titleScreen(w: number, L: Layout): void {
 }
 
 const MODES: [string, string, string][] = [
-  ["learn", "modeLearn", "modeLearnDesc"], ["journey", "modeJourney", "modeJourneyDesc"], ["daily", "modeDaily", "modeDailyDesc"],
-  ["practice", "modePractice", "modePracticeDesc"], ["challenge", "modeChallenge", "modeChallengeDesc"],
+  ["learn", "modeLearn", "modeLearnDesc"], ["journey", "modeJourney", "modeJourneyDesc"], ["packs", "modePacks", "modePacksDesc"],
+  ["daily", "modeDaily", "modeDailyDesc"], ["practice", "modePractice", "modePracticeDesc"], ["challenge", "modeChallenge", "modeChallengeDesc"],
 ];
 const INFO: Record<string, [string, string]> = {
-  learn: ["modeLearn", "infoLearn"], journey: ["modeJourney", "infoJourney"], daily: ["nameDaily", "infoDaily"],
-  practice: ["modePractice", "infoPractice"], challenge: ["modeChallenge", "infoChallenge"],
+  learn: ["modeLearn", "infoLearn"], journey: ["modeJourney", "infoJourney"], packs: ["modePacks", "infoPacks"],
+  daily: ["nameDaily", "infoDaily"], practice: ["modePractice", "infoPractice"], challenge: ["modeChallenge", "infoChallenge"],
 };
+const PACK_INFO_KEYS: Record<string, string> = {
+  kids: "infoPackKids", starter: "infoPackStarter", regular: "infoPackRegular",
+  jumbo: "infoPackJumbo", extreme: "infoPackExtreme", cover: "infoPackCover",
+  bridges: "infoPackBridges", warps: "infoPackWarps", timed: "infoPackTimed",
+};
+function packDoneCount(packId: string, bestScores: Record<string, number>): number {
+  const prefix = `pack-${packId}-`;
+  let n = 0;
+  for (const k of Object.keys(bestScores)) if (k.startsWith(prefix)) n++;
+  return n;
+}
 function modesScreen(w: number, L: Layout): void {
   ui.style(__l10nStyle("h2c")).id("modes-h").label(T("chooseMode"));
   const gw = Math.min(w, 1152);
@@ -398,8 +438,13 @@ function modesScreen(w: number, L: Layout): void {
     id: `mode-${id}`, title: T(name), desc: T(desc), name: `${T(name)}. ${T(desc)}`, selected: app.pendingMode === id,
     act: () => {
       selectMode(id);
+      if (id === "daily") dailyDaysAgo = 0;
+      if (id === "packs") { selectedPack = null; packPage = 0; }
       detailFrame = frame().frame;
-      if (primaryPointer() !== "coarse") { app.focusNext = id === "learn" || id === "daily" ? "btn-mode-start" : firstLevel(id); app.openedFrame = frame().frame; }
+      if (primaryPointer() !== "coarse") {
+        app.focusNext = id === "learn" ? "btn-mode-start" : id === "daily" ? "daily-today" : id === "packs" ? "pack-kids" : firstLevel(id);
+        app.openedFrame = frame().frame;
+      }
     },
   }));
   gridCards("mode-grid", items, gw, L.phone ? 150 : 192);
@@ -408,20 +453,83 @@ function modesScreen(w: number, L: Layout): void {
   const pw = Math.min(w, 736);
   lastSize.set("mode-detail", ui.column("mode-detail", () => {
     const iw = pw - 48;
+    const prog = platform.progress();
+    if (m === "packs") {
+      const pack = selectedPack ? Content.getPack(selectedPack) : null;
+      if (!pack) {
+        para(T(INFO[m]![0]), iw, "h2", "mode-detail-name");
+        para(T(INFO[m]![1]), iw, "tagline-l", "mode-detail-info");
+        flow("mode-detail-row", [{ id: "btn-mode-back", text: T("back"), style: "btn-secondary", act: showModes }], iw, 12);
+        gridCards("pack-list", Content.PACKS.map((pk) => {
+          const done = packDoneCount(pk.id, prog.bestScores);
+          const title = packName(pk.id);
+          const desc = `${T(PACK_INFO_KEYS[pk.id]!)} · ${T("packProgress", { done, total: pk.count })}`;
+          return {
+            id: `pack-${pk.id}`, title, desc, name: `${title}, ${desc}`,
+            act: () => { selectedPack = pk.id; packPage = 0; detailFrame = frame().frame; },
+          };
+        }), iw, L.phone ? 140 : 192);
+        return;
+      }
+      const done = packDoneCount(pack.id, prog.bestScores);
+      let nextN = 1;
+      for (let n = 1; n <= pack.count; n++) {
+        if (prog.bestScores[Content.packLevelId(pack.id, n)] == null) { nextN = n; break; }
+      }
+      const pages = Math.max(1, Math.ceil(pack.count / PACK_PAGE_SIZE));
+      if (packPage >= pages) packPage = pages - 1;
+      const start = packPage * PACK_PAGE_SIZE + 1;
+      const end = Math.min(pack.count, start + PACK_PAGE_SIZE - 1);
+      para(packName(pack.id), iw, "h2", "pack-detail-name");
+      para(`${T(PACK_INFO_KEYS[pack.id]!)} · ${T("packProgress", { done, total: pack.count })}`, iw, "tagline-l", "pack-detail-info");
+      flow("pack-detail-row", [
+        { id: "btn-pack-play-next", text: T("packPlayNext", { n: nextN }), act: () => startLevel(Content.packLevelId(pack.id, nextN)) },
+        { id: "btn-pack-all", text: T("packAllPacks"), style: "btn-secondary", act: () => { selectedPack = null; packPage = 0; } },
+        { id: "btn-mode-back", text: T("back"), style: "btn-ghost", act: showModes },
+      ], iw, 12);
+      flow("pack-page-row", [
+        { id: "btn-pack-prev", text: T("packPrev"), style: "btn-small", disabled: packPage <= 0, act: () => { if (packPage > 0) packPage--; } },
+        { id: "btn-pack-next", text: T("packNext"), style: "btn-small", disabled: packPage >= pages - 1, act: () => { if (packPage < pages - 1) packPage++; } },
+      ], iw, 12);
+      para(T("packPage", { page: packPage + 1, pages }), iw, "text", "pack-page-label");
+      const boardCards: Card[] = [];
+      for (let n = start; n <= end; n++) {
+        const id = Content.packLevelId(pack.id, n);
+        const best = prog.bestScores[id];
+        const title = levelName(id);
+        const sub = best != null ? T("best", { n: best }) : T("notCompleted");
+        boardCards.push({ id: `lvl-${id}`, title, desc: sub, name: `${title}, ${sub}`, act: () => startLevel(id) });
+      }
+      gridCards("pack-boards", boardCards, iw, L.phone ? 120 : 156);
+      return;
+    }
     para(T(INFO[m]![0]), iw, "h2", "mode-detail-name");
     para(T(INFO[m]![1]), iw, "tagline-l", "mode-detail-info");
-    const ids = levelIds(m);
-    if (!ids.length) {
+    if (m === "learn") {
       flow("mode-detail-row", [
-        { id: "btn-mode-start", text: T("start"), act: () => (m === "learn" ? startLevel("tutorial") : startDaily()) },
+        { id: "btn-mode-start", text: T("start"), act: () => startLevel("tutorial") },
         { id: "btn-mode-back", text: T("back"), style: "btn-secondary", act: showModes },
       ], iw, 12);
       return;
     }
     flow("mode-detail-row", [{ id: "btn-mode-back", text: T("back"), style: "btn-secondary", act: showModes }], iw, 12);
-    const prog = platform.progress();
+    if (m === "daily") {
+      flow("daily-date-row", [
+        { id: "daily-today", text: T("dailyToday"), style: "btn-secondary", selected: dailyDaysAgo === 0, act: () => { dailyDaysAgo = 0; } },
+        { id: "daily-yesterday", text: T("dailyYesterday"), style: "btn-secondary", selected: dailyDaysAgo === 1, act: () => { dailyDaysAgo = 1; } },
+      ], iw);
+      const ids = Content.dailyPackIds(platform.now(), dailyDaysAgo);
+      para(T("lvlDaily", { date: ids[0]!.slice(6) }), iw, "text", "daily-pack-date");
+      gridCards("daily-list", ids.map((id, index) => {
+        const title = T("dailyBoard", { n: index + 1 });
+        const best = prog.bestScores[id] ?? prog.dailiesDone[id];
+        const desc = best != null ? T("best", { n: best }) : T("notCompleted");
+        return { id: `lvl-${id}`, title, desc, name: `${title}, ${desc}`, act: () => startLevel(id) };
+      }), iw, L.phone ? 130 : 192);
+      return;
+    }
     const doneMap = m === "journey" ? prog.stagesDone : m === "challenge" ? prog.challengesDone : {};
-    gridCards("journey-list", ids.map((id) => {
+    gridCards("journey-list", levelIds(m).map((id) => {
       const best = doneMap[id];
       const sub = best != null ? T("best", { n: best }) : m === "practice" ? T("freshBoard") : T("notCompleted");
       return { id: `lvl-${id}`, title: levelName(id), desc: sub, name: `${levelName(id)}, ${sub}`, act: () => startLevel(id) };
@@ -522,7 +630,7 @@ function keysFor(action: string): string {
 }
 function helpScreen(w: number): void {
   para(T("howToPlay"), w, "h2", "help-h");
-  const cards = ["ruleGoal", "ruleNoCross", "ruleRouting", "ruleReeling", "ruleScoring"].map((k) => rich(k));
+  const cards = ["ruleGoal", "ruleNoCross", "ruleRouting", "ruleReeling", "ruleSpecials", "ruleScoring"].map((k) => rich(k));
   cards.push(rich("keysHelp", {
     move: keysFor("left") + keysFor("right") + keysFor("up") + keysFor("down"), select: keysFor("select"), reel: keysFor("reel"),
     undo: keysFor("undo"), hint: keysFor("hint"), pause: keysFor("pause"), camera: keysFor("camera"),

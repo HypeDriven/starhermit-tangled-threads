@@ -9,7 +9,7 @@ import { writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { generateLevel } from '../src/content.js';
-import { createGame, applyAction, scoreState } from '../src/rules.js';
+import { createGame, applyAction, scoreState, isBridge, warpPartner, warpPairIndex } from '../src/rules.js';
 import { readFileSync } from 'node:fs';
 const STRINGS = JSON.parse(readFileSync(new URL('../assets/strings.json', import.meta.url), 'utf8'));
 
@@ -21,18 +21,30 @@ const t = (k, v = {}) => EN[k].replace(/\{(\w+)\}/g, (m, x) => (v[x] != null ? S
 export function cellLabel(state, cell) {
   const info = new Map();
   state.strands.forEach((s, i) => {
-    s.path.forEach((c, k) => info.set(c, { strand: i, tip: k === s.path.length - 1, anchor: k === 0, done: s.done }));
+    s.path.forEach((c, k) => {
+      const prev = info.get(c);
+      if (prev && prev.strand !== undefined && prev.strand !== i) {
+        info.set(c, { ...prev, secondStrand: i, tip: prev.tip || k === s.path.length - 1 });
+      } else {
+        info.set(c, { ...(prev || {}), strand: i, tip: k === s.path.length - 1, anchor: k === 0, done: s.done });
+      }
+    });
     if (!s.done) info.set(s.spool, { ...(info.get(s.spool) || {}), spool: i });
   });
   const r = Math.floor(cell / state.cols), c = cell % state.cols;
   const where = t('cellWhere', { row: r + 1, col: c + 1 });
   const inf = info.get(cell);
+  const bridge = isBridge(state, cell);
+  const warpPair = warpPairIndex(state, cell);
   if (inf && inf.strand !== undefined) {
     const part = t(inf.tip ? 'partTip' : inf.anchor ? 'partAnchor' : 'partBody');
-    const flags = (inf.done ? t('cellReeled') : '') + (inf.spool !== undefined ? t('cellOnSpool') : '');
+    const flags = (inf.done ? t('cellReeled') : '') + (inf.spool !== undefined ? t('cellOnSpool') : '')
+      + (bridge ? t('cellOnBridge') : '') + (warpPair >= 0 ? t('cellOnWarp', { pair: warpPair + 1 }) : '');
     return t('cellStrand', { n: inf.strand + 1, part, flags, where });
   }
   if (inf && inf.spool !== undefined) return t('cellEmptySpool', { n: inf.spool + 1, where });
+  if (bridge) return t('cellBridge', { where });
+  if (warpPair >= 0) return t('cellWarp', { pair: warpPair + 1, where });
   return t('cellEmpty', { where });
 }
 
@@ -53,10 +65,23 @@ function solveKeys(level, lines) {
       go(sol[k]);
       lines.push('key Enter 1', 'frames 3');
       state = applyAction(state, { type: 'extend', strand: i, cell: sol[k] });
+      if (warpPartner(state, sol[k]) === sol[k + 1]) {
+        cursor = sol[k + 1]; // cursor snaps to warp exit
+        k++;
+      }
     }
-    lines.push('key KeyR 1', 'frames 5');
-    state = applyAction(state, { type: 'reel', strand: i });
+    if (!level.cover) {
+      lines.push('key KeyR 1', 'frames 5');
+      state = applyAction(state, { type: 'reel', strand: i });
+    }
   });
+  if (level.cover) {
+    level.solution.forEach((sol, i) => {
+      go(sol[sol.length - 1]);
+      lines.push(`# reel strand ${i + 1}`, 'key Enter 1', 'frames 5');
+      state = applyAction(state, { type: 'reel', strand: i });
+    });
+  }
   return state;
 }
 /** Solves a level by finger on the board mirror's cells (select the anchor, each cell, the spool again to reel). */
@@ -168,11 +193,38 @@ function write(name, lines) { if (main) writeFileSync(join(out, name), lines.joi
 }
 // --- the menus: Help, Settings, Daily
 {
-  const L = header("the menus on a desktop: How to play, Settings from the title (left-handed tray on, then off), and today's Daily started and left.", '1280x800@1');
+  const L = header('Help, Settings and both Daily packs on a desktop.', '1280x800@1');
   L.push('until 600 =Play', 'frames 30', 'click =Help', 'until 300 No crossings.', 'save help', 'click =Close', 'until 300 =Play', 'frames 10',
     'click =Settings', 'until 300 Left-handed controls', 'frames 10', 'click =Left-handed controls #2', 'frames 10', 'click =Left-handed controls #2', 'frames 10', 'save settings', 'click =Back', 'until 300 =Play', 'frames 10',
-    'click =Play', 'until 300 Choose a mode', 'frames 10', 'click Daily.', 'frames 10', 'click =Start', 'until 300 Reeled 0/', 'expect Daily 20', 'frames 30',
+    'click =Play', 'until 300 Choose a mode', 'frames 10', 'click Daily.', 'frames 10', 'expect Board 1,', 'expect Board 2,', 'expect Board 3,',
+    'click =Yesterday', 'frames 10', 'save daily-yesterday', 'click Board 2,', 'until 300 Reeled 0/', 'expect Board 2', 'frames 30',
     'key Escape 1', 'until 300 =Leave round', 'frames 10', 'click =Leave round', 'until 300 =Play');
   write('menus.play', L);
+}
+// --- Packs: Full Loom, Bridges, Warps, and Time Trial solved / verified on desktop
+{
+  const L = header('Packs browser + Full Loom, Bridges, Warps solved by keyboard and Time Trial clock verified.', '1280x800@1');
+  L.push('until 600 =Play', 'frames 30', 'click =Play', 'until 300 Choose a mode', 'frames 10', 'click Packs.', 'frames 10', 'expect Kids,', 'expect Extreme,', 'expect Full Loom,', 'expect Bridges,', 'expect Warps,', 'expect Time Trial,');
+  // Full Loom #1
+  const cov = generateLevel('pack-cover-1');
+  L.push('click Full Loom, Cover', 'frames 10', 'click =Play board 1', 'until 300 Filled ', 'frames 30');
+  resultsLines(solveKeys(cov, L), L, cov);
+  L.push('save pack-cover-results', 'click =Home', 'until 300 =Play', 'frames 10');
+  // Bridges #1
+  const br = generateLevel('pack-bridges-1');
+  L.push('click =Play', 'until 300 Choose a mode', 'frames 10', 'click Packs.', 'frames 10', 'click Bridges, Cross', 'frames 10', 'click =Play board 1', 'until 300 Reeled 0/', 'frames 30');
+  resultsLines(solveKeys(br, L), L, br);
+  L.push('save pack-bridges-results', 'click =Home', 'until 300 =Play', 'frames 10');
+  // Warps #1
+  const wp = generateLevel('pack-warps-1');
+  L.push('click =Play', 'until 300 Choose a mode', 'frames 10', 'click Packs.', 'frames 10', 'click Warps, Jump', 'frames 10', 'click =Play board 1', 'until 300 Reeled 0/', 'frames 30');
+  resultsLines(solveKeys(wp, L), L, wp);
+  L.push('save pack-warps-results', 'click =Home', 'until 300 =Play', 'frames 10');
+  // Time Trial #1
+  const tm = generateLevel('pack-timed-1');
+  const tmMin = Math.floor((tm.timeLimitMs - 1000) / 60000);
+  L.push('click =Play', 'until 300 Choose a mode', 'frames 10', 'click Packs.', 'frames 10', 'click Time Trial, Beat', 'frames 10', 'click =Play board 1', 'until 300 Reeled 0/', `expect Time ${tmMin}:`, 'frames 20',
+    'key Escape 1', 'until 300 =Leave round', 'frames 10', 'click =Leave round', 'until 300 =Play');
+  write('packs-mechanics.play', L);
 }
 if (main) console.log('wrote', out);

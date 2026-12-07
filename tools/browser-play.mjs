@@ -16,6 +16,7 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { existsSync, readFileSync, readdirSync, statSync, mkdirSync } from 'node:fs';
 import { extname, join, normalize, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { generateLevel } from '../src/content.js';
 import { createGame, applyAction } from '../src/rules.js';
 import { cellLabel } from './gen-plays.mjs';
@@ -47,7 +48,7 @@ const server = createServer((req, res) => {
   res.writeHead(200, { 'content-type': types[extname(file)] ?? 'application/octet-stream' }).end(readFileSync(file));
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const url = `http://127.0.0.1:${server.address().port}/`;
+const url = `http://127.0.0.1:${server.address().port}/${process.env.TT_BROWSER_QUERY ?? ''}`;
 
 const views = [
   { name: 'desktop', viewport: { width: 1280, height: 800 } },
@@ -60,7 +61,8 @@ const STAGE1 = {
   phone: [[[163, 356], [162, 409], [161, 466], [229, 466], [296, 466]], [[300, 527], [230, 527], [160, 527], [90, 527]], [[100, 356], [97, 409], [94, 466]]],
 };
 
-const { launchChrome } = await import('/home/albert/games/tools/gpu-chrome.mjs');
+const chromeHelper = process.env.TT_CHROME_HELPER ?? '/home/albert/games/tools/gpu-chrome.mjs';
+const { launchChrome } = await import(pathToFileURL(chromeHelper).href);
 const { browser, gpu, close } = await launchChrome(chromium);
 console.log(`# chrome on ${gpu}`);
 let failed = false;
@@ -187,6 +189,13 @@ for (const v of views) {
       await mirrorLevel('practice-easy');
       await results();
       await shot('practice-results');
+      await press('Home');
+      await openMode(/^Daily\./);
+      await press('Yesterday');
+      await shot('daily-yesterday');
+      await pickLevel(/^Board 2,/);
+      await inRound();
+      await page.getByText(/Daily \d{4}-\d{2}-\d{2} · Board 2/).first().waitFor({ timeout: 15000 });
     }
     reached = true;
   } catch (e) { problems.push(`play: ${String(e.message || e).split('\n')[0]}`); await shot('failed'); }

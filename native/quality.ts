@@ -3,10 +3,9 @@
 // its Auto gave it) keyed by the runtime's quality tier (frame().quality),
 // with the reel sparks and dust motes scaled within the tier by the level
 // (frame().levelIndex, at most 2×), as the browser build scaled them by its
-// hardware level. The runtime owns the rest of what the old Graphics tab
-// did: Auto and the level choice, render scale and the pixel-ratio cap,
-// adaptive resolution, the frame-rate limit and readout. The old tab's
-// per-effect overrides are not offered (the runtime's Options choose a level).
+// hardware level. These looks are the scene's requests. The runtime's Auto
+// mode adjusts the base level and render scale. Its Custom mode can lower the
+// scene's shadows, antialiasing, ambient occlusion, bloom and color grading.
 import { levelSettings, type GraphicsLevel, type LevelSettings, type QualityTier } from "starhermit:engine";
 import type { AntialiasMode } from "starhermit:scene";
 

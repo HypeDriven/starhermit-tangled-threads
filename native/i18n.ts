@@ -98,6 +98,14 @@ export function rich(key: string, vars?: Vars): { head: string; body: string } {
   const strip = (x: string): string => x.replace(/<[^>]+>/g, "");
   return m ? { head: strip(m[1]!), body: strip(m[2]!) } : { head: "", body: strip(s) };
 }
+const PACK_NAME_KEYS: Record<string, string> = {
+  kids: "namePackKids", starter: "namePackStarter", regular: "namePackRegular",
+  jumbo: "namePackJumbo", extreme: "namePackExtreme", cover: "namePackCover",
+  bridges: "namePackBridges", warps: "namePackWarps", timed: "namePackTimed",
+};
+export function packName(packId: string): string {
+  return PACK_NAME_KEYS[packId] ? T(PACK_NAME_KEYS[packId]!) : packId;
+}
 /** i18n.js levelName: the display name of a level id. */
 export function levelName(id: string): string {
   let m: RegExpExecArray | null;
@@ -105,6 +113,12 @@ export function levelName(id: string): string {
   if ((m = /^stage-(\d+)$/.exec(id))) return T("lvlStage", { n: m[1]! });
   if ((m = /^practice-(easy|medium|hard)$/.exec(id))) return T("lvlPractice", { level: T("diff" + m[1]![0]!.toUpperCase() + m[1]!.slice(1)) });
   if ((m = /^challenge-(\d+)$/.exec(id))) return T("lvlChallenge", { n: m[1]! });
-  if ((m = /^daily-(.+)$/.exec(id))) return T("lvlDaily", { date: m[1]! });
+  if ((m = /^cover-(\d+)$/.exec(id))) return T("lvlCover", { n: m[1]! });
+  if ((m = /^pack-([a-z]+)-(\d+)$/.exec(id))) return T("lvlPack", { pack: packName(m[1]!), n: m[2]! });
+  if ((m = /^daily-(\d{4}-\d{2}-\d{2})(?:-([23]))?$/.exec(id))) {
+    const day = T("lvlDaily", { date: m[1]! });
+    const board = T("dailyBoard", { n: m[2] ?? "1" });
+    return `${day} · ${board}`;
+  }
   return id;
 }

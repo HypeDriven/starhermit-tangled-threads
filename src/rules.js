@@ -49,10 +49,10 @@ function spoolOwner(state, cell) {
 /* ---------------- state construction ---------------- */
 
 /**
- * level: { id, cols, rows, par, moveLimit?, strands: [{color, spool, anchor}] }
+ * level: { id, cols, rows, par, moveLimit?, timeLimitMs?, cover?, bridges?, warps?, strands: [{color, spool, anchor}] }
  */
 export function createGame(level) {
-  return {
+  const game = {
     version: SCHEMA_VERSION,
     seed: level.id,
     cols: level.cols,
@@ -73,6 +73,60 @@ export function createGame(level) {
     })),
     terminal: null,
   };
+  // Optional rules, present only when used so existing boards keep their exact state shape.
+  if (level.cover === true) game.cover = true;
+  if (level.timeLimitMs != null) game.timeLimitMs = level.timeLimitMs;
+  if (Array.isArray(level.bridges) && level.bridges.length) game.bridges = level.bridges.slice();
+  if (Array.isArray(level.warps) && level.warps.length) game.warps = level.warps.map((p) => [p[0], p[1]]);
+  return game;
+}
+
+/** Number of distinct board cells currently covered by any strand. */
+export function coveredCount(state) {
+  const seen = new Set();
+  for (const s of state.strands) for (const c of s.path) seen.add(c);
+  return seen.size;
+}
+
+/** True when every cell of the board lies on some strand's path. */
+export function isCovered(state) {
+  return coveredCount(state) >= state.cols * state.rows;
+}
+
+/** True when `cell` is a bridge cell where two perpendicular strands may cross. */
+export function isBridge(state, cell) {
+  return Array.isArray(state.bridges) && state.bridges.includes(cell);
+}
+
+/** Returns the linked warp partner cell, or -1 if `cell` is not a warp cell. */
+export function warpPartner(state, cell) {
+  if (!Array.isArray(state.warps)) return -1;
+  for (const [a, b] of state.warps) {
+    if (a === cell) return b;
+    if (b === cell) return a;
+  }
+  return -1;
+}
+
+/** Returns the 0-based warp pair index for `cell`, or -1 if not a warp cell. */
+export function warpPairIndex(state, cell) {
+  if (!Array.isArray(state.warps)) return -1;
+  for (let i = 0; i < state.warps.length; i++) {
+    const [a, b] = state.warps[i];
+    if (a === cell || b === cell) return i;
+  }
+  return -1;
+}
+
+function stepAxis(state, a, b) {
+  return cellRow(state, a) === cellRow(state, b) ? 'h' : 'v';
+}
+
+function strandAxisOnBridge(state, strand, cell) {
+  const idx = strand.path.indexOf(cell);
+  if (idx > 0) return stepAxis(state, strand.path[idx - 1], cell);
+  if (idx === 0 && strand.path.length > 1) return stepAxis(state, cell, strand.path[1]);
+  return null;
 }
 
 /* ---------------- legality ---------------- */
@@ -83,6 +137,10 @@ export function createGame(level) {
  */
 export function checkAction(state, action) {
   if (state.terminal) return { ok: false, reason: 'game-over' };
+  if (action.type === 'timeout') {
+    if (state.timeLimitMs == null) return { ok: false, reason: 'no-time-limit' };
+    return { ok: true };
+  }
   const s = state.strands[action.strand];
   if (!s) return { ok: false, reason: 'no-such-strand' };
 
@@ -92,10 +150,36 @@ export function checkAction(state, action) {
     if (!Number.isInteger(cell) || cell < 0 || cell >= state.cols * state.rows) return { ok: false, reason: 'out-of-bounds' };
     const head = s.path[s.path.length - 1];
     if (!isAdjacent(state, head, cell)) return { ok: false, reason: 'not-adjacent' };
+    // Leaving a bridge cell must continue straight along the same axis.
+    if (isBridge(state, head) && s.path.length >= 2) {
+      const prev = s.path[s.path.length - 2];
+      const dr1 = cellRow(state, head) - cellRow(state, prev), dc1 = cellCol(state, head) - cellCol(state, prev);
+      const dr2 = cellRow(state, cell) - cellRow(state, head), dc2 = cellCol(state, cell) - cellCol(state, head);
+      if (dr1 !== dr2 || dc1 !== dc2) return { ok: false, reason: 'bridge-straight' };
+    }
+    if (isBridge(state, cell)) {
+      if (s.path.includes(cell)) return { ok: false, reason: 'crosses-self' };
+      const entryAxis = stepAxis(state, head, cell);
+      for (const other of state.strands) {
+        if (other.id !== s.id && other.path.includes(cell)) {
+          if (strandAxisOnBridge(state, other, cell) === entryAxis) return { ok: false, reason: 'cell-occupied' };
+        }
+      }
+      const so = spoolOwner(state, cell);
+      if (so !== -1 && so !== s.id) return { ok: false, reason: 'wrong-spool' };
+      return { ok: true };
+    }
     const occ = occupiedBy(state, cell);
     if (occ !== -1) return { ok: false, reason: occ === s.id ? 'crosses-self' : 'cell-occupied' };
     const so = spoolOwner(state, cell);
     if (so !== -1 && so !== s.id) return { ok: false, reason: 'wrong-spool' };
+    const partner = warpPartner(state, cell);
+    if (partner !== -1) {
+      const occP = occupiedBy(state, partner);
+      if (occP !== -1) return { ok: false, reason: occP === s.id ? 'crosses-self' : 'cell-occupied' };
+      const soP = spoolOwner(state, partner);
+      if (soP !== -1 && soP !== s.id) return { ok: false, reason: 'wrong-spool' };
+    }
     return { ok: true };
   }
 
@@ -109,6 +193,7 @@ export function checkAction(state, action) {
     if (s.done) return { ok: false, reason: 'strand-done' };
     const head = s.path[s.path.length - 1];
     if (head !== s.spool) return { ok: false, reason: 'not-at-spool' };
+    if (state.cover && !isCovered(state)) return { ok: false, reason: 'board-not-covered' };
     return { ok: true };
   }
 
@@ -149,14 +234,23 @@ export function applyAction(state, action) {
   const next = {
     ...state,
     tick: state.tick + 1,
-    moves: action.type === 'retract' ? state.moves : state.moves + 1,
+    moves: action.type === 'retract' || action.type === 'timeout' ? state.moves : state.moves + 1,
     strands: state.strands.map((s) => ({ ...s, path: s.path.slice() })),
   };
+  if (action.type === 'timeout') {
+    next.terminal = { reason: 'time-up', score: scoreState(next) };
+    return next;
+  }
   const s = next.strands[action.strand];
   if (action.type === 'extend') {
     s.path.push(action.cell);
+    const partner = warpPartner(next, action.cell);
+    if (partner !== -1) s.path.push(partner);
   } else if (action.type === 'retract') {
-    s.path.pop();
+    const popped = s.path.pop();
+    if (s.path.length > 1 && warpPartner(next, popped) === s.path[s.path.length - 1]) {
+      s.path.pop();
+    }
   } else if (action.type === 'reel') {
     s.done = true;
   }
@@ -166,6 +260,11 @@ export function applyAction(state, action) {
     next.terminal = { reason: 'move-limit', score: scoreState(next) };
   }
   return next;
+}
+
+/** Terminate a timed round when its clock runs out. */
+export function expireTime(state) {
+  return applyAction(state, { type: 'timeout' });
 }
 
 /** Record a rejected action attempt (counts toward tie-breaks). */

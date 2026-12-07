@@ -36,7 +36,7 @@ export class Session {
     this.elapsedMs = 0;
     this._resumeAt = null;
     this.mode = opts.mode || this.level.mode;
-    this.ranked = this.mode === 'daily' || this.mode === 'journey' || this.mode === 'challenge';
+    this.ranked = this.mode !== 'learn' && this.mode !== 'practice';
     this.assists = { hints: 0 };
   }
 
@@ -56,9 +56,30 @@ export class Session {
     return this.elapsedMs + (this._resumeAt != null ? Date.now() - this._resumeAt : 0);
   }
 
+  /** Milliseconds left on a time-trial clock, or null if untimed. */
+  timeRemainingMs() {
+    if (this.level.timeLimitMs == null) return null;
+    return Math.max(0, this.level.timeLimitMs - this.now());
+  }
+
+  /** End the round if a time-trial clock has reached zero. Returns terminal or null. */
+  checkTime() {
+    if (this.phase !== 'active' || this.level.timeLimitMs == null || this.state.terminal) return null;
+    if (this.now() < this.level.timeLimitMs) return null;
+    const id = nextCommandId(this.sessionId);
+    this.state = applyAction(this.state, { type: 'timeout' });
+    this.log.push({ id, type: 'timeout' });
+    this.undone = [];
+    this.hashes.push(hashState(this.state));
+    this.setPhase('results', 'time-up');
+    return this.state.terminal;
+  }
+
   /** Dispatch a gameplay command. Returns { ok, reason?, events? }. */
   dispatch(cmd) {
     if (this.phase !== 'active') return { ok: false, reason: 'not-active' };
+    const timedOut = this.checkTime();
+    if (timedOut) return { ok: false, reason: 'time-up', terminal: timedOut };
     const action = { type: cmd.type, strand: cmd.strand, cell: cmd.cell };
     const chk = checkAction(this.state, action);
     if (!chk.ok) {

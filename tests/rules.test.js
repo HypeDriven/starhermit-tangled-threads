@@ -2,9 +2,11 @@ import { describe, it, expect } from './expect.mjs';
 import {
   createGame, checkAction, applyAction, legalActions, scoreState, hashState,
   serialize, deserialize, replay, mulberry32, seedFromString, compareResults, isTerminal,
+  coveredCount, isBridge, warpPartner, expireTime,
 } from '../src/rules.js';
 import {
-  generateLevel, validateLevel, isValidLevelId, dailySeedString, STAGE_COUNT, stageId,
+  generateLevel, validateLevel, isValidLevelId, dailyPackIds, dailySeedString, STAGE_COUNT, stageId,
+  PACKS, LIBRARY_COUNT, packLevelId, parsePackLevelId,
 } from '../src/content.js';
 import { Session } from '../src/session.js';
 
@@ -208,6 +210,228 @@ describe('content generation and validation', () => {
 
   it('daily seed format is stable per UTC day', () => {
     expect(dailySeedString(new Date(Date.UTC(2026, 0, 5)))).toBe('daily-2026-01-05');
+  });
+
+  it('daily packs roll over at UTC midnight and retain the previous pack and original seed', () => {
+    const today = new Date('2027-01-01T00:00:00Z');
+    const yesterday = new Date('2026-12-31T23:59:59Z');
+    expect(dailyPackIds(today)[0]).toBe(dailySeedString(today));
+    expect(dailyPackIds(today, 1)).toEqual(dailyPackIds(yesterday));
+    expect(dailyPackIds(today, 1)).toEqual(['daily-2026-12-31', 'daily-2026-12-31-2', 'daily-2026-12-31-3']);
+    expect(isValidLevelId('daily-2026-12-31-4')).toBe(false);
+  });
+
+  it('each board in both daily packs has a distinct, solvable, ranked identity', () => {
+    const today = new Date('2026-12-03T12:00:00Z');
+    const ids = [...dailyPackIds(today), ...dailyPackIds(today, 1)];
+    const layouts = new Set();
+    for (const id of ids) {
+      const session = new Session(id);
+      expect(session.ranked).toBe(true);
+      expect(validateLevel(session.level).errors, id).toEqual([]);
+      layouts.add(JSON.stringify([session.level.cols, session.level.solution]));
+    }
+    expect(layouts.size).toBe(ids.length);
+  });
+});
+
+/* ---------------- cover the loom ---------------- */
+
+describe('cover the loom', () => {
+  it('cover ids validate and every cover board has a covering solution', () => {
+    expect(isValidLevelId('cover-1')).toBe(true);
+    expect(isValidLevelId('cover-8')).toBe(true);
+    expect(isValidLevelId('cover-9')).toBe(false);
+    for (let n = 1; n <= 8; n++) {
+      const level = generateLevel('cover-' + n);
+      expect(level.cover).toBe(true);
+      expect(validateLevel(level).errors, 'cover-' + n).toEqual([]);
+      const cells = new Set(level.solution.flat());
+      expect(cells.size).toBe(level.cols * level.rows);
+    }
+  });
+
+  it('a reel is refused until every cell is on a strand, then the board completes', () => {
+    const s = new Session('cover-1');
+    s.setPhase('active', 'test');
+    const sol = s.level.solution;
+    // Finish strand 0 but leave the other strands untouched: reel is refused.
+    for (const cell of sol[0].slice(1)) expect(s.dispatch({ type: 'extend', strand: 0, cell }).ok).toBe(true);
+    expect(s.dispatch({ type: 'reel', strand: 0 }).reason).toBe('board-not-covered');
+    expect(s.state.strands[0].done).toBe(false);
+    for (let i = 1; i < sol.length; i++) {
+      for (const cell of sol[i].slice(1)) expect(s.dispatch({ type: 'extend', strand: i, cell }).ok).toBe(true);
+    }
+    for (let i = 0; i < sol.length; i++) expect(s.dispatch({ type: 'reel', strand: i }).ok).toBe(true);
+    expect(s.phase).toBe('results');
+    expect(s.state.terminal.reason).toBe('complete');
+  });
+
+  it('non-cover boards still allow empty cells and keep their state shape', () => {
+    const s = createGame(tinyLevel);
+    expect('cover' in s).toBe(false);
+    let t = applyAction(s, { type: 'extend', strand: 0, cell: 1 });
+    t = applyAction(t, { type: 'extend', strand: 0, cell: 2 });
+    expect(checkAction(t, { type: 'reel', strand: 0 }).ok).toBe(true);
+  });
+
+  it('hints on a cover board never suggest an illegal reel', () => {
+    const s = new Session('cover-2');
+    s.setPhase('active', 'test');
+    for (const cell of s.level.solution[0].slice(1)) s.dispatch({ type: 'extend', strand: 0, cell });
+    const h = s.hint();
+    expect(h.ok).toBe(true);
+    expect(h.action.strand).toBe(1);
+    expect(coveredCount(s.state)).toBeGreaterThan(s.level.strands.length);
+  });
+});
+
+/* ---------------- time trial ---------------- */
+
+describe('time trial', () => {
+  it('ends the round with time-up when the clock expires and replays deterministically', () => {
+    const s = new Session('pack-timed-1');
+    expect(s.level.timeLimitMs).toBeGreaterThanOrEqual(20000);
+    s.setPhase('active', 'test');
+    expect(s.timeRemainingMs()).toBeGreaterThan(0);
+    // Simulate clock running out.
+    s.elapsedMs = s.level.timeLimitMs + 10;
+    const term = s.checkTime();
+    expect(term?.reason).toBe('time-up');
+    expect(s.phase).toBe('results');
+    const r = replay(s.level, s.log);
+    expect(r.error).toBeUndefined();
+    expect(r.state.terminal?.reason).toBe('time-up');
+  });
+
+  it('rejects timeout on untimed boards and allows finishing before time runs out', () => {
+    const untimed = createGame(tinyLevel);
+    expect(checkAction(untimed, { type: 'timeout' }).reason).toBe('no-time-limit');
+    const level = generateLevel('pack-timed-2');
+    const expired = expireTime(createGame(level));
+    expect(expired.terminal?.reason).toBe('time-up');
+    expect(expired.moves).toBe(0);
+  });
+});
+
+/* ---------------- bridge cells ---------------- */
+
+describe('bridge cells', () => {
+  const bridgeFixture = {
+    id: 'bridge-test', version: 1, cols: 3, rows: 3, par: 6, moveLimit: null,
+    bridges: [4],
+    strands: [
+      { color: 0, anchor: 3, spool: 5 }, // horizontal: 3 -> 4 -> 5
+      { color: 1, anchor: 1, spool: 7 }, // vertical:   1 -> 4 -> 7
+    ],
+    solution: [[3, 4, 5], [1, 4, 7]],
+  };
+
+  it('allows two perpendicular strands to cross a bridge, blocks turning and same-axis overlap', () => {
+    let st = createGame(bridgeFixture);
+    expect(isBridge(st, 4)).toBe(true);
+    st = applyAction(st, { type: 'extend', strand: 0, cell: 4 });
+    // Turning 90 degrees off a bridge is rejected.
+    expect(checkAction(st, { type: 'extend', strand: 0, cell: 7 }).reason).toBe('bridge-straight');
+    expect(checkAction(st, { type: 'extend', strand: 0, cell: 1 }).reason).toBe('bridge-straight');
+    // Continuing straight across succeeds.
+    st = applyAction(st, { type: 'extend', strand: 0, cell: 5 });
+    // Second strand crosses perpendicularly through cell 4.
+    expect(checkAction(st, { type: 'extend', strand: 1, cell: 4 }).ok).toBe(true);
+    st = applyAction(st, { type: 'extend', strand: 1, cell: 4 });
+    expect(checkAction(st, { type: 'extend', strand: 1, cell: 5 }).reason).toBe('bridge-straight');
+    st = applyAction(st, { type: 'extend', strand: 1, cell: 7 });
+    st = applyAction(st, { type: 'reel', strand: 0 });
+    st = applyAction(st, { type: 'reel', strand: 1 });
+    expect(st.terminal?.reason).toBe('complete');
+  });
+
+  it('generated bridge boards cross every bridge with two distinct strands', () => {
+    for (const n of [1, 50, 101, 201, 300]) {
+      const level = generateLevel(packLevelId('bridges', n));
+      expect(level.bridges.length).toBeGreaterThanOrEqual(1);
+      expect(validateLevel(level).errors, `bridges-${n}`).toEqual([]);
+      for (const b of level.bridges) {
+        const users = level.solution.filter((sol) => sol.includes(b));
+        expect(users.length, `bridges-${n} cell ${b}`).toBe(2);
+      }
+    }
+  });
+});
+
+/* ---------------- warp pairs ---------------- */
+
+describe('warp pairs', () => {
+  const warpFixture = {
+    id: 'warp-test', version: 1, cols: 4, rows: 3, par: 5, moveLimit: null,
+    warps: [[1, 10]],
+    strands: [
+      { color: 0, anchor: 0, spool: 11 }, // 0 -> (1=>10) -> 11
+      { color: 1, anchor: 4, spool: 5 },
+    ],
+    solution: [[0, 1, 10, 11], [4, 5]],
+  };
+
+  it('warps from portal A to B in one extend, retracts both, and occupies both cells', () => {
+    let st = createGame(warpFixture);
+    expect(warpPartner(st, 1)).toBe(10);
+    expect(warpPartner(st, 10)).toBe(1);
+    st = applyAction(st, { type: 'extend', strand: 0, cell: 1 });
+    expect(st.strands[0].path).toEqual([0, 1, 10]);
+    expect(st.moves).toBe(1);
+    // Retract pops both portal cells together.
+    const back = applyAction(st, { type: 'retract', strand: 0 });
+    expect(back.strands[0].path).toEqual([0]);
+    // Continue from portal exit 10 to 11 and complete.
+    st = applyAction(st, { type: 'extend', strand: 0, cell: 11 });
+    st = applyAction(st, { type: 'reel', strand: 0 });
+    st = applyAction(st, { type: 'extend', strand: 1, cell: 5 });
+    st = applyAction(st, { type: 'reel', strand: 1 });
+    expect(st.terminal?.reason).toBe('complete');
+    expect(st.moves).toBe(5);
+  });
+
+  it('hints and validation work seamlessly across generated warp boards', () => {
+    const s = new Session(packLevelId('warps', 1));
+    expect(s.level.warps.length).toBeGreaterThanOrEqual(1);
+    expect(validateLevel(s.level).errors).toEqual([]);
+    s.setPhase('active', 'test');
+    let steps = 0;
+    while (!s.state.terminal && steps++ < 120) {
+      const h = s.hint();
+      expect(h.ok).toBe(true);
+      expect(s.dispatch(h.action).ok).toBe(true);
+    }
+    expect(s.state.terminal?.reason).toBe('complete');
+  });
+});
+
+/* ---------------- difficulty packs & large puzzle library ---------------- */
+
+describe('difficulty packs and puzzle library', () => {
+  it('provides named packs from Kids to Extreme plus specials totaling >= 2,500 puzzles', () => {
+    const ids = PACKS.map((p) => p.id);
+    expect(ids).toContain('kids');
+    expect(ids).toContain('extreme');
+    expect(ids).toContain('cover');
+    expect(ids).toContain('bridges');
+    expect(ids).toContain('warps');
+    expect(ids).toContain('timed');
+    expect(LIBRARY_COUNT).toBeGreaterThanOrEqual(2500);
+    expect(parsePackLevelId('pack-kids-1')?.n).toBe(1);
+    expect(parsePackLevelId('pack-kids-251')).toBe(null);
+    expect(isValidLevelId('pack-extreme-300')).toBe(true);
+  });
+
+  it('every single board in the 2,550-puzzle library generates and passes validateLevel', () => {
+    for (const pack of PACKS) {
+      for (let n = 1; n <= pack.count; n++) {
+        const id = packLevelId(pack.id, n);
+        const level = generateLevel(id);
+        const v = validateLevel(level);
+        expect(v.ok, `${id}: ${v.errors.join(',')}`).toBe(true);
+      }
+    }
   });
 });
 

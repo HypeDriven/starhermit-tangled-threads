@@ -123,12 +123,10 @@ export function closeHelp(): void {
 export function showSettings(): void { app.settingsFromTitle = true; open("pause"); }
 
 // ------------------------------------------------------------------ session lifecycle
-export function startDaily(): void { startLevel(Content.dailySeedString(platform.now())); }
 export function startLevel(levelId: string): void {
   let level: ReturnType<typeof Content.generateLevel>;
   try { level = Content.generateLevel(levelId); }
   catch (e) {
-    // a few Daily dates have no board (content.js gives up after 64 salts; kept as the browser build had it)
     toast(T("validationFailed", { errors: e instanceof Error ? e.message : String(e) }), 5);
     return;
   }
@@ -175,9 +173,15 @@ export function leaveRound(): void { platform.clearSnapshot(); showTitle(); }
 export function nextLevel(): void {
   const s = app.session;
   if (!s) { showTitle(); return; }
-  const m = /^stage-(\d+)$/.exec(s.level.id);
-  if (m && +m[1]! < Content.STAGE_COUNT) startLevel(Content.stageId(+m[1]! + 1));
-  else showTitle();
+  let m = /^stage-(\d+)$/.exec(s.level.id);
+  if (m && +m[1]! < Content.STAGE_COUNT) { startLevel(Content.stageId(+m[1]! + 1)); return; }
+  m = /^challenge-(\d+)$/.exec(s.level.id);
+  if (m && +m[1]! < 12) { startLevel("challenge-" + (+m[1]! + 1)); return; }
+  m = /^cover-(\d+)$/.exec(s.level.id);
+  if (m && +m[1]! < 8) { startLevel("cover-" + (+m[1]! + 1)); return; }
+  const pk = Content.parsePackLevelId(s.level.id);
+  if (pk && pk.n < pk.pack.count) { startLevel(Content.packLevelId(pk.pack.id, pk.n + 1)); return; }
+  showTitle();
 }
 
 const ACH_KEYS: Record<string, string> = { "first-completion": "achFirst", "mechanic-mastery": "achMastery", "streak-3": "achStreak", "milestone-20": "achHalf", "journeyman-40": "achMaster" };
@@ -223,7 +227,11 @@ function finishRound(): void {
   open("results");
   announce(T("totalScore", { headline: resultsHeadline(), total: score.total }), true);
 }
-export function resultsHeadline(): string { return app.results?.reason === "complete" ? T("boardComplete") : T("outOfMoves"); }
+export function resultsHeadline(): string {
+  if (app.results?.reason === "complete") return T("boardComplete");
+  if (app.results?.reason === "time-up") return T("timeUp");
+  return T("outOfMoves");
+}
 
 // ------------------------------------------------------------------ tutorial
 function updateTutorialText(): void {
@@ -268,6 +276,7 @@ const ERR: Record<string, string> = {
   "not-adjacent": "errNotAdjacent", "cell-occupied": "errCellOccupied", "crosses-self": "errCrossesSelf", "wrong-spool": "errWrongSpool",
   "not-at-spool": "errNotAtSpool", "strand-done": "errStrandDone", "too-short": "errTooShort", "game-over": "errGameOver",
   "not-active": "errNotActive", "no-undo": "errNoUndo", "nothing-to-undo": "errNothingToUndo",
+  "board-not-covered": "errBoardNotCovered", "bridge-straight": "errBridgeStraight", "time-up": "errTimeUp",
 };
 function explain(reason: string | undefined): void {
   const key = ERR[reason ?? ""] ?? "errDefault";
@@ -278,10 +287,25 @@ function explain(reason: string | undefined): void {
 }
 function tryExtend(strand: number, cell: number): boolean {
   const s = app.session!;
+  const prevLen = s.state.strands[strand]!.path.length;
   const res = s.dispatch({ type: "extend", strand, cell });
-  if (!res.ok) { explain(res.reason); return false; }
+  if (!res.ok) {
+    if (res.terminal) { syncAll(); finishRound(); }
+    else explain(res.reason);
+    return false;
+  }
+  const st = s.state.strands[strand]!;
+  const warped = st.path.length > prevLen + 1;
   audio.play("extend");
-  haptic(12);
+  haptic(warped ? 24 : 12);
+  if (warped) {
+    const exitCell = st.path[st.path.length - 1]!;
+    const color = s.level.strands[strand]!.color;
+    render.burstAt(render.cellToWorld(s.level, cell), color);
+    render.burstAt(render.cellToWorld(s.level, exitCell), color);
+    app.cursorCell = exitCell;
+    drag = null;
+  }
   tutorialCheck("extend", strand);
   syncAll();
   if (res.terminal) finishRound();
@@ -290,7 +314,11 @@ function tryExtend(strand: number, cell: number): boolean {
 export function tryReel(strand: number): boolean {
   const s = app.session!;
   const res = s.dispatch({ type: "reel", strand });
-  if (!res.ok) { explain(res.reason); return false; }
+  if (!res.ok) {
+    if (res.terminal) { syncAll(); finishRound(); }
+    else explain(res.reason);
+    return false;
+  }
   audio.play("reel");
   haptic(70);
   const def = s.level.strands[strand]!;
@@ -327,8 +355,10 @@ export function doHint(): void {
   const res = s.hint();
   if (!res.ok || !res.action) { explain(res.reason); return; }
   const a = res.action;
-  const colorKey = COLOR_KEYS[s.state.strands[a.strand]!.color];
-  const color = (): string => (colorKey ? T(colorKey) : T("strandN", { n: a.strand + 1 }));
+  if (a.strand == null) return;
+  const strandIdx = a.strand;
+  const colorKey = COLOR_KEYS[s.state.strands[strandIdx]!.color];
+  const color = (): string => (colorKey ? T(colorKey) : T("strandN", { n: strandIdx + 1 }));
   let msg: () => string;
   if (a.type === "extend") {
     const row = Math.floor(a.cell! / s.state.cols) + 1, col = (a.cell! % s.state.cols) + 1;
@@ -356,6 +386,11 @@ function handleCell(cell: number): void {
   if (app.selection >= 0) {
     const st = s.state.strands[app.selection]!;
     if (st.path[st.path.length - 2] === cell) { tryRetract(app.selection); return; }
+    if (st.path.length >= 3 && Rules.warpPartner(s.state, st.path[st.path.length - 1]!) === st.path[st.path.length - 2] && st.path[st.path.length - 3] === cell) {
+      tryRetract(app.selection); return;
+    }
+    // Legal extend takes precedence over switching selection (e.g. crossing an occupied bridge cell).
+    if (Rules.checkAction(s.state, { type: "extend", strand: app.selection, cell }).ok) { tryExtend(app.selection, cell); return; }
     // reaching for another strand switches selection; it is not a rules foul
     if (occ >= 0 && occ !== app.selection) { selectStrand(occ); return; }
     if (occ === app.selection) { announce(T("tapBehind")); return; }
@@ -379,10 +414,10 @@ function handleSpool(strand: number): void {
 export function onMirrorCell(cell: number): void {
   const s = app.session;
   if (!s || s.phase !== "active") return;
+  app.cursorCell = cell;
   const spoolIdx = s.state.strands.findIndex((x) => !x.done && x.spool === cell);
   if (spoolIdx >= 0) { handleSpool(spoolIdx); return; }
   handleCell(cell);
-  app.cursorCell = cell;
 }
 function moveCursor(dc: number, dr: number): void {
   const s = app.session;
@@ -456,8 +491,10 @@ function pointerInput(wasPlaying: boolean): void {
       drag = { x: p.x, y: p.y, moved: false };
       ui.setFocus(null);
       if (hit && hit.kind === "strand") {
-        // tapping an already-selected strand's body behind the tip pulls it back
-        if (app.selection !== hit.strand) selectStrand(hit.strand);
+        // Crossing onto an occupied bridge cell extends the active strand instead of switching selection.
+        if (app.selection >= 0 && app.selection !== hit.strand && hit.cell !== undefined && Rules.checkAction(s.state, { type: "extend", strand: app.selection, cell: hit.cell }).ok) {
+          tryExtend(app.selection, hit.cell);
+        } else if (app.selection !== hit.strand) selectStrand(hit.strand);
         else if (hit.cell !== undefined) handleCell(hit.cell);
       } else if (hit && hit.kind === "spool") { handleSpool(hit.strand); drag = null; }
       else if (hit && hit.kind === "cell") handleCell(hit.cell);
@@ -553,6 +590,10 @@ onUpdate((dt) => {
   applyLook();
   applyTokens(ui.preferences().highContrast);
   audio.update(dt);
+  if (playing() && app.session!.checkTime()) {
+    syncAll();
+    finishRound();
+  }
 });
 onRender(__l10nRender(() => {
   const wasPlaying = playing();

@@ -65,9 +65,13 @@ scene.add(selRing, ghost);
 
 let world: Group | null = null;
 let boardCells: Mesh[] = [];
+let bridgeMeshes: Mesh[] = [];
+let warpRings: Mesh[] = [];
+let coverDots = new Map<number, Mesh>();
 let spoolMeshes: Group[] = [];
 let strandGroups: Group[] = [];
-let tubeCache: (Mesh | null)[] = [];
+let tubeCache: Mesh[][] = [];
+const WARP_COLORS = [0xf5c84c, 0x4cd6d0, 0xf27ca6];
 const sparks = new Map<number, GPUParticleEmitter>();
 let motes: Points | null = null;
 let moteSeed: number[] = [];
@@ -170,6 +174,8 @@ export function applyLook(next: Look): void {
   renderer.shadowMap.enabled = sz > 0;
   keyLight.castShadow = sz > 0;
   if (sz > 0) keyLight.shadow.mapSize = sz;
+  // Engine 1.58.0: contact-hardening lamp shadows (PCSS) on High/Ultra tiers.
+  (keyLight.shadow as { penumbra?: { angle: number; maxRadius?: number } | null }).penumbra = sz >= 2048 ? { angle: 1.1, maxRadius: 0.35 } : null;
   // High threshold: only the selected tip, reel sparks and hot highlights bloom.
   renderer.bloom = next.bloom !== null ? { strength: 0.5, radius: 0.45, threshold: 0.88, resolution: next.bloom } : null;
   // GTAOPass: radius 0.5, distance exponent 1.5, thickness 1, scale 1, 16 / 8 samples; the Poisson denoise per tier.
@@ -335,7 +341,7 @@ function disposeWorld(): void {
   });
   scene.remove(world);
   world = null;
-  boardCells = []; spoolMeshes = []; strandGroups = []; tubeCache = [];
+  boardCells = []; bridgeMeshes = []; warpRings = []; coverDots.clear(); spoolMeshes = []; strandGroups = []; tubeCache = [];
   motes = null;
 }
 function rebuild(): void {
@@ -394,6 +400,70 @@ export function buildLevel(level: LevelDef, opts: { showcase?: boolean; keepStat
     w.add(m);
   }
 
+  if (level.cover) {
+    const dotGeo = new SphereGeometry(0.08, 10, 8);
+    const dotMat = surface({ color: 0xe8c474, roughness: 0.35, metalness: 0.6 });
+    for (let cell = 0; cell < level.cols * level.rows; cell++) {
+      const dot = new Mesh(dotGeo, dotMat);
+      dot.position.copy(cellToWorld(level, cell));
+      dot.position.y = 0.08;
+      dot.userData = { cell };
+      coverDots.set(cell, dot);
+      w.add(dot);
+    }
+  }
+
+  if (level.bridges?.length) {
+    const railMat = surface({ color: 0xc29563, roughness: 0.55, metalness: 0.08 });
+    const deckMat = surface({ color: 0x7b5636, roughness: 0.7 });
+    const grooveMat = surface({ color: 0x3b2a1e, roughness: 0.9 });
+    const railGeo = new BoxGeometry(0.92, 0.05, 0.08);
+    const postGeo = new BoxGeometry(0.08, 0.19, 0.08);
+    const deckGeo = new BoxGeometry(0.86, 0.03, 0.42);
+    const grooveGeo = new BoxGeometry(0.46, 0.025, 0.92);
+    for (const b of level.bridges) {
+      const p = cellToWorld(level, b);
+      const addPart = (geo: BoxGeometry, mat: Material, ox: number, oy: number, oz: number): void => {
+        const part = new Mesh(geo, mat);
+        part.position.set(p.x + ox, oy, p.z + oz);
+        part.castShadow = true;
+        part.receiveShadow = true;
+        part.userData = { cell: b };
+        bridgeMeshes.push(part);
+        w.add(part);
+      };
+      addPart(grooveGeo, grooveMat, 0, 0.068, 0);
+      addPart(deckGeo, deckMat, 0, 0.225, 0);
+      addPart(railGeo, railMat, 0, 0.26, -0.25);
+      addPart(railGeo, railMat, 0, 0.26, 0.25);
+      for (const sx of [-0.38, 0.38]) for (const sz of [-0.25, 0.25]) addPart(postGeo, railMat, sx, 0.15, sz);
+    }
+  }
+
+  if (level.warps?.length) {
+    const ringGeo = new TorusGeometry(0.32, 0.055, 10, 28);
+    const wellGeo = new CylinderGeometry(0.26, 0.26, 0.02, 24);
+    const wellMat = surface({ color: 0x18151f, roughness: 0.4, metalness: 0.3 });
+    level.warps.forEach((pair, pi) => {
+      const wColor = WARP_COLORS[pi % WARP_COLORS.length]!;
+      const ringMat = surface({ color: wColor, roughness: 0.3, metalness: 0.5, emissive: wColor, emissiveIntensity: 0.45 });
+      for (const cell of pair) {
+        const p = cellToWorld(level, cell);
+        const well = new Mesh(wellGeo, wellMat);
+        well.position.set(p.x, 0.072, p.z);
+        well.userData = { cell };
+        w.add(well);
+        const ring = new Mesh(ringGeo, ringMat);
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.set(p.x, 0.095, p.z);
+        ring.castShadow = true;
+        ring.userData = { cell };
+        warpRings.push(ring);
+        w.add(ring);
+      }
+    });
+  }
+
   level.strands.forEach((s, i) => {
     const g = makeSpool(strandColor(s.color));
     g.position.copy(cellToWorld(level, s.spool));
@@ -435,26 +505,52 @@ export function showShowcase(level: LevelDef, state: Pick<State, "strands">): vo
 
 // ---------------------------------------------------------------- state → view
 type BeadMat = MeshStandardMaterial | MeshLambertMaterial;
+function isWarpStep(level: LevelDef, a: number, b: number): boolean {
+  if (!level.warps) return false;
+  for (const [x, y] of level.warps) if ((x === a && y === b) || (x === b && y === a)) return true;
+  return false;
+}
+function isBridgeCell(level: LevelDef, cell: number): boolean {
+  return !!level.bridges && level.bridges.includes(cell);
+}
+function bridgeHeight(level: LevelDef, seg: number[], k: number): { y: number; horiz: boolean } {
+  const cell = seg[k]!;
+  const other = k > 0 ? seg[k - 1]! : seg[k + 1];
+  if (other === undefined) return { y: 0.18, horiz: false };
+  const horiz = Math.floor(other / level.cols) === Math.floor(cell / level.cols);
+  return { y: horiz ? 0.35 : 0.13, horiz };
+}
+
 /** render.js syncState: beads at the path's ends, the tube along it, the selection lift and ring. */
 export function syncState(state: Pick<State, "strands">, selection = -1): void {
   lastState = state; lastSelection = selection;
   if (!world || !levelRef || !look) return;
   const level = levelRef;
+  if (coverDots.size) {
+    const covered = new Set<number>();
+    for (const s of state.strands) for (const c of s.path) covered.add(c);
+    for (const [cell, dot] of coverDots) dot.visible = !covered.has(cell);
+  }
   state.strands.forEach((s, i) => {
     const g = strandGroups[i];
     if (!g) return;
-    const old = tubeCache[i];
-    if (old) {
-      g.remove(old);
-      old.geometry.dispose();
-      (old.material as Material).dispose();
-      tubeCache[i] = null;
+    const oldList = tubeCache[i];
+    if (oldList) {
+      for (const old of oldList) {
+        g.remove(old);
+        old.geometry.dispose();
+        (old.material as Material).dispose();
+      }
+      tubeCache[i] = [];
     }
-    const pts = s.path.map((cell) => { const p = cellToWorld(level, cell); p.y = 0.18; return p; });
     const anchor = g.children.find((o) => o.userData.anchor) as Mesh;
     const tip = g.children.find((o) => o.userData.tip) as Mesh;
-    anchor.position.copy(pts[0]!);
-    tip.position.copy(pts[pts.length - 1]!);
+    const startPt = cellToWorld(level, s.path[0]!); startPt.y = 0.18;
+    const endCell = s.path[s.path.length - 1]!;
+    const endPt = cellToWorld(level, endCell);
+    endPt.y = isBridgeCell(level, endCell) ? bridgeHeight(level, s.path, s.path.length - 1).y : 0.18;
+    anchor.position.copy(startPt);
+    tip.position.copy(endPt);
     const doneFade = s.done ? 0.15 : 1;
     for (const m of [anchor, tip]) {
       const mat = m.material as BeadMat;
@@ -464,21 +560,55 @@ export function syncState(state: Pick<State, "strands">, selection = -1): void {
     }
     const lift = i === selection && !reducedMotion ? 0.14 : 0;
     anchor.position.y += lift; tip.position.y += lift;
-    if (pts.length >= 2 && !s.done) {
-      const curve = new CatmullRomCurve3(pts.map((p) => p.clone().add(new Vector3(0, lift, 0))));
+    if (s.path.length >= 2 && !s.done) {
+      // Split the path at warp jumps so no tube stretches between portal cells.
+      const segments: number[][] = [[]];
+      for (let k = 0; k < s.path.length; k++) {
+        const cell = s.path[k]!;
+        const cur = segments[segments.length - 1]!;
+        if (cur.length && isWarpStep(level, cur[cur.length - 1]!, cell)) segments.push([cell]);
+        else cur.push(cell);
+      }
       const [radial, perCell] = look!.budget.tube;
-      const segs = Math.max(8, pts.length * perCell);
-      const geo = new TubeGeometry(curve, segs, STRAND_R, radial, false);
-      // stretch the yarn texture so the twist keeps a constant pitch along the strand
-      const uv = geo.getAttribute("uv") as BufferAttribute, len = curve.getLength() * 2.2;
-      for (let k = 0; k < uv.count; k++) uv.setX(k, uv.getX(k) * len);
-      uv.needsUpdate = true;
-      const tube = new Mesh(geo, strandMaterial(strandColor(s.color)));
-      tube.castShadow = true;
-      tube.receiveShadow = detailed();
-      tube.userData = { strand: i };
-      tubeCache[i] = tube;
-      g.add(tube);
+      const built: Mesh[] = [];
+      for (const seg of segments) {
+        if (seg.length < 2) continue;
+        const pts: Vector3[] = [];
+        for (let k = 0; k < seg.length; k++) {
+          const cell = seg[k]!;
+          const p = cellToWorld(level, cell);
+          if (isBridgeCell(level, cell)) {
+            const bh = bridgeHeight(level, seg, k);
+            if (bh.horiz && k > 0 && k < seg.length - 1) {
+              const prev = cellToWorld(level, seg[k - 1]!);
+              const next = cellToWorld(level, seg[k + 1]!);
+              const dir = Math.sign(next.x - prev.x) || 1;
+              pts.push(new Vector3(p.x - dir * 0.36, 0.28 + lift, p.z));
+              pts.push(new Vector3(p.x, bh.y + lift, p.z));
+              pts.push(new Vector3(p.x + dir * 0.36, 0.28 + lift, p.z));
+              continue;
+            }
+            p.y = bh.y + lift;
+          } else {
+            p.y = 0.18 + lift;
+          }
+          pts.push(p);
+        }
+        const curve = new CatmullRomCurve3(pts);
+        const segs = Math.max(8, pts.length * perCell);
+        const geo = new TubeGeometry(curve, segs, STRAND_R, radial, false);
+        // stretch the yarn texture so the twist keeps a constant pitch along the strand
+        const uv = geo.getAttribute("uv") as BufferAttribute, len = curve.getLength() * 2.2;
+        for (let k = 0; k < uv.count; k++) uv.setX(k, uv.getX(k) * len);
+        uv.needsUpdate = true;
+        const tube = new Mesh(geo, strandMaterial(strandColor(s.color)));
+        tube.castShadow = true;
+        tube.receiveShadow = detailed();
+        tube.userData = { strand: i };
+        g.add(tube);
+        built.push(tube);
+      }
+      tubeCache[i] = built;
     }
     const spool = spoolMeshes[i];
     if (spool) { spool.userData.done = s.done; spool.scale.setScalar(s.done ? 1.05 : 1); }
@@ -621,7 +751,7 @@ export function pick(x: number, y: number): Hit | null {
   camera.updateMatrixWorld();
   pointerToNdc(x, y, ndc);
   raycaster.setFromCamera(ndc, camera);
-  const targets: Object3D[] = [...boardCells];
+  const targets: Object3D[] = [...boardCells, ...bridgeMeshes, ...warpRings];
   for (const g of spoolMeshes) targets.push(...g.children);
   for (const g of strandGroups) targets.push(...g.children);
   const hits = raycaster.intersectObjects(targets, false);
@@ -673,6 +803,7 @@ export function update(dt: number, w: number, h: number): void {
   camera.lookAt(camTarget);
   keyLight.intensity = KEY_INTENSITY * (moving ? 1 + 0.025 * Math.sin(animT * 1.3) + 0.015 * Math.sin(animT * 3.7) : 1);
   selRing.scale.setScalar(moving ? 1 + 0.06 * Math.sin(animT * 4) : 1);
+  for (let i = 0; i < warpRings.length; i++) warpRings[i]!.scale.setScalar(moving ? 1 + 0.05 * Math.sin(animT * 3.2 + i) : 1);
   for (const sp of spoolMeshes) if (sp.userData.done) sp.scale.setScalar(moving ? 1.05 + Math.sin(animT * 3) * 0.03 : 1.05);
   if (motes && moving) {
     const p = motes.geometry.getAttribute("position") as BufferAttribute;

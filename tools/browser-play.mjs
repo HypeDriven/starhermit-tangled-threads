@@ -65,10 +65,14 @@ const chromeHelper = process.env.TT_CHROME_HELPER ?? '/home/albert/games/tools/g
 const { launchChrome } = await import(pathToFileURL(chromeHelper).href);
 const { browser, gpu, close } = await launchChrome(chromium);
 console.log(`# chrome on ${gpu}`);
+// SwiftShader draws a few frames a second: every wait, and every widget lookup, is that much longer.
+const slow = gpu === 'software' ? 8 : 1;
 let failed = false;
 for (const v of views) {
   const ctx = await browser.newContext({ viewport: v.viewport, isMobile: v.isMobile, hasTouch: v.hasTouch, deviceScaleFactor: v.deviceScaleFactor });
   const page = await ctx.newPage();
+  const pause = (ms) => page.waitForTimeout(ms * slow);
+  page.setDefaultTimeout(30000 * slow);
   const cdp = v.hasTouch ? await ctx.newCDPSession(page) : null;
   const problems = [];
   const environment = /^No available adapters\.$|GL Driver Message/;
@@ -80,7 +84,7 @@ for (const v of views) {
   page.on('response', (r) => { if (r.status() >= 400 && !/\/api\//.test(r.url())) problems.push(`http ${r.status()}: ${r.url()}`); });
   await page.goto(url, { waitUntil: 'load', timeout: 120000 });
   const started = await page.waitForFunction(() => ['running', 'error'].includes(document.documentElement.dataset.starhermit), null, { timeout: 90000 }).then(() => true, () => false);
-  await page.waitForTimeout(4000);
+  await pause(4000);
   const shot = async (name) => { if (shots) { mkdirSync(shots, { recursive: true }); await page.screenshot({ path: join(shots, `${v.name}-${name}.png`) }); } };
   const find = (name) => page.getByRole('button', { name, exact: true }).or(page.getByRole('checkbox', { name, exact: true })).or(page.getByText(name, { exact: true })).first();
   /** A tap / click at window coordinates (CSS px). */
@@ -90,46 +94,70 @@ for (const v of views) {
       await page.waitForTimeout(80);
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     } else await page.mouse.click(x, y);
-    await page.waitForTimeout(250);
+    await pause(250);
+  };
+  /** The widget's box once it has stopped moving (menus slide in; a slow page is still doing so). */
+  const settled = async (el) => {
+    let b = await el.boundingBox();
+    for (let i = 0; i < 20; i++) {
+      await pause(150);
+      const n = await el.boundingBox();
+      if (b && n && Math.abs(n.x - b.x) < 1 && Math.abs(n.y - b.y) < 1) return n;
+      b = n;
+    }
+    return b;
   };
   /** A press on a widget (or a table target): the mouse on the desktop, a finger on the phones. */
   const press = async (name) => {
     const el = find(name);
-    await el.waitFor({ timeout: 15000 });
-    const b = await el.boundingBox();
+    await el.waitFor({ timeout: 15000 * slow });
+    const b = await settled(el);
     const x = b.x + b.width / 2, y = b.y + b.height / 2;
     if (cdp) {
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y, id: 1 }] });
       await page.waitForTimeout(80);
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     } else await page.mouse.click(x, y);
-    await page.waitForTimeout(250);
+    await pause(250);
   };
   let reached = false;
-  const results = async () => { await page.getByText('Board complete!', { exact: true }).first().waitFor({ timeout: 60000 }); await page.waitForTimeout(600); };
-  const inRound = async () => { await page.getByText(/^Reeled 0\//).first().waitFor({ timeout: 60000 }); await page.waitForTimeout(2500); };
-  const openMode = async (re) => { await press('Play'); await page.waitForTimeout(500); const b = page.getByRole('button', { name: re }).first(); await b.waitFor({ timeout: 15000 }); const bb = await b.boundingBox(); await tapAt(bb.x + bb.width / 2, bb.y + bb.height / 2); await page.waitForTimeout(500); };
-  const pickLevel = async (re) => { const b = page.getByRole('button', { name: re }).first(); await b.waitFor({ timeout: 15000 }); await b.scrollIntoViewIfNeeded().catch(() => {}); const bb = await b.boundingBox(); await tapAt(bb.x + bb.width / 2, bb.y + bb.height / 2); };
+  const results = async () => { await page.getByText('Board complete!', { exact: true }).first().waitFor({ timeout: 60000 * slow }); await pause(600); };
+  const inRound = async () => { await page.getByText(/^Reeled 0\//).first().waitFor({ timeout: 60000 * slow }); await pause(2500); };
+  // A tap can be lost while a slow page is still laying a dialog out: tap again while the menu stays.
+  const openMode = async (re) => {
+    const chooser = page.getByText('Choose a mode', { exact: true }).first();
+    const shows = (state) => chooser.waitFor({ state, timeout: 5000 * slow }).then(() => true, () => false);
+    for (let i = 0; i < 4 && !(await chooser.isVisible()); i++) { await press('Play'); await shows('visible'); }
+    for (let i = 0; i < 4 && (await chooser.isVisible()); i++) {
+      const bb = await settled(page.getByRole('button', { name: re }).first());
+      await tapAt(bb.x + bb.width / 2, bb.y + bb.height / 2);
+      await shows('hidden');
+    }
+  };
   /** A straight drag (mouse) or swipe (finger) in `steps` moves. */
   const dragTo = async ([x1, y1], [x2, y2], steps = 12) => {
     if (cdp) {
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x1, y: y1, id: 1 }] });
-      for (let i = 1; i <= steps; i++) { await page.waitForTimeout(30); await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x1 + ((x2 - x1) * i) / steps, y: y1 + ((y2 - y1) * i) / steps, id: 1 }] }); }
+      for (let i = 1; i <= steps; i++) { await pause(30); await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x1 + ((x2 - x1) * i) / steps, y: y1 + ((y2 - y1) * i) / steps, id: 1 }] }); }
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     } else {
       await page.mouse.move(x1, y1); await page.mouse.down();
-      for (let i = 1; i <= steps; i++) { await page.waitForTimeout(30); await page.mouse.move(x1 + ((x2 - x1) * i) / steps, y1 + ((y2 - y1) * i) / steps); }
+      for (let i = 1; i <= steps; i++) { await pause(30); await page.mouse.move(x1 + ((x2 - x1) * i) / steps, y1 + ((y2 - y1) * i) / steps); }
       await page.mouse.up();
     }
-    await page.waitForTimeout(400);
+    await pause(400);
   };
+  const pickLevel = async (re) => { const b = page.getByRole('button', { name: re }).first(); await b.waitFor({ state: 'attached', timeout: 15000 * slow });
+    // Below the fold of a short window: swipe the list up, as a player does.
+    for (let i = 0; i < 6 && !(await b.isVisible()); i++) { const { width, height } = v.viewport; await dragTo([width / 2, height * 0.8], [width / 2, height * 0.35]); await pause(400); }
+    await b.waitFor({ timeout: 15000 * slow }); await b.scrollIntoViewIfNeeded().catch(() => {}); const bb = await settled(b); await tapAt(bb.x + bb.width / 2, bb.y + bb.height / 2); };
   /** Stage 1 on the 3D board: select the anchor, drag along the solution's straight legs, press the spool to reel. */
   const boardStage1 = async (pts) => {
     const legs = [[[0, 2], [2, 4]], [[0, 3]], [[0, 2]]];
     for (let i = 0; i < 3; i++) {
-      await tapAt(...pts[i][0]); await page.waitForTimeout(300);
+      await tapAt(...pts[i][0]); await pause(300);
       for (const [a, b] of legs[i]) await dragTo(pts[i][a], pts[i][b]);
-      await tapAt(...pts[i][pts[i].length - 1]); await page.waitForTimeout(500);
+      await tapAt(...pts[i][pts[i].length - 1]); await pause(500);
     }
   };
   /** A level by presses on the board mirror's cells (named as ui.js named them). */
@@ -156,11 +184,11 @@ for (const v of views) {
       await press('Next');
       await inRound();
       await page.keyboard.press('Escape');
-      await find('Resume').waitFor({ timeout: 15000 });
-      await page.waitForTimeout(500);
+      await find('Resume').waitFor({ timeout: 15000 * slow });
+      await pause(500);
       await shot('pause');
       await press('Resume');
-      await page.waitForTimeout(500);
+      await pause(500);
       await mirrorLevel('stage-2');
       await results();
       await shot('stage-2-results');
@@ -173,7 +201,7 @@ for (const v of views) {
       await results();
       await shot('learn-results');
       await press('Home');
-      await page.waitForTimeout(800);
+      await pause(800);
       await openMode(/^Journey\./);
       await pickLevel(/^Stage 1,/);
       await inRound();
@@ -191,11 +219,12 @@ for (const v of views) {
       await shot('practice-results');
       await press('Home');
       await openMode(/^Daily\./);
-      await press('Yesterday');
+      const yesterday = page.getByRole('button', { name: 'Yesterday', exact: true });
+      for (let i = 0; i < 4 && (await yesterday.getAttribute('aria-pressed')) !== 'true'; i++) { await press('Yesterday'); await pause(600); }
       await shot('daily-yesterday');
       await pickLevel(/^Board 2,/);
       await inRound();
-      await page.getByText(/Daily \d{4}-\d{2}-\d{2} · Board 2/).first().waitFor({ timeout: 15000 });
+      await page.getByText(/Daily \d{4}-\d{2}-\d{2} · Board 2/).first().waitFor({ timeout: 15000 * slow });
     }
     reached = true;
   } catch (e) { problems.push(`play: ${String(e.message || e).split('\n')[0]}`); await shot('failed'); }

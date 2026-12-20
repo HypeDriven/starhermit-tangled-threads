@@ -335,6 +335,7 @@ function disposeWorld(): void {
   sparks.clear();
   world.traverse((o: Object3D) => {
     const m = o as Mesh;
+    if (o instanceof InstancedMesh) o.dispose();
     if (m.geometry) m.geometry.dispose();
     const mat = m.material as Material | Material[] | undefined;
     if (mat) for (const x of Array.isArray(mat) ? mat : [mat]) x.dispose();
